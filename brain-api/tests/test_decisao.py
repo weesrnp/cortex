@@ -225,6 +225,23 @@ def test_revogadas_ficam_apos_validas_em_ordem_estavel(monkeypatch):
     assert [r.chunk_id for r in saida] == [3, 6, 1, 5, 4, 2]
 
 
+def test_revogada_do_topo_fica_depois_das_vigentes_do_topo(monkeypatch):
+    monkeypatch.setattr(settings, 'decisao_ativa', True)
+    monkeypatch.setattr(settings, 'decisao_n', 6)
+    monkeypatch.setattr(settings, 'decisao_chave_env', 'CHAVE_TESTE_DECISAO')
+    monkeypatch.setenv('CHAVE_TESTE_DECISAO', 'segredo')
+    candidatos = [resultado(i) for i in range(1, 7)]
+    candidatos[3].vigencia = 'revogada'
+    async def atual(self, query, limit, *args): return candidatos
+    async def escolher(query, trechos, **kwargs):
+        return [trechos[i - 1] for i in (4, 3, 2, 6, 1, 5)], 'ok'
+    monkeypatch.setattr(HybridSearchEngine, '_search_atual', atual)
+    monkeypatch.setattr(search, 'reranquear', escolher)
+    saida = rodar(HybridSearchEngine(None, None).search('q', limit=3))
+    # o reranque pôs as revogadas 4 e 2 no topo: elas ficam, depois da vigente 3; nenhuma vigente de fora sobe
+    assert [r.chunk_id for r in saida] == [3, 4, 2]
+
+
 def test_buscas_concorrentes_nao_misturam_estado(monkeypatch):
     monkeypatch.setattr(settings, 'decisao_ativa', True)
     monkeypatch.setattr(settings, 'decisao_chave_env', 'CHAVE_TESTE_DECISAO')

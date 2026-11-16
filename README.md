@@ -209,7 +209,9 @@ cofre (.md e .pdf) ──► parser (trechos por cabeçalho, ficha da nota, meta
   revogada e qual nota vale (`substituida_por: "[[Nota nova]]"`). Com `vigente_desde` no futuro, o aviso diz desde
   quando ela vale, sem rebaixar. As chaves em inglês também valem (`revoked_at`, `superseded_by`, `valid_from`), e o
   `perfil.yaml` pode trocar os nomes (`vigencia:`). A nota é
-  lida de novo quando o arquivo muda, então basta editar o frontmatter.
+  lida de novo quando o arquivo muda, então basta editar o frontmatter. Com o reranque ligado (`DECISAO_ATIVA`), a
+  revogada que ficou entre os primeiros resultados aparece depois das notas vigentes desse grupo, com o aviso; as
+  outras revogadas vão para o fim da lista.
 - As buscas pela API e pelo MCP vão para `search_log`, com a pergunta já mascarada. É a base do `brain_consolidar` e do
   `avaliar_feedback.py`. O log e o feedback não vêm do cofre: apagar o volume do banco apaga os dois.
 

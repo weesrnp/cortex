@@ -218,7 +218,10 @@ class HybridSearchEngine:
                                               timeout_s=settings.decisao_timeout_s)
         ordenados = escolhidos + candidatos[settings.decisao_n:]
         if estado == "ok":
-            ordenados = sorted(ordenados, key=lambda r: r.vigencia == "revogada")
+            # A revogada que o reranque pôs entre as `limit` primeiras fica, depois das vigentes desse topo: o aviso
+            # dela diz qual nota vale. As outras revogadas vão para o fim.
+            def revogada(r): return r.vigencia == "revogada"
+            ordenados = sorted(ordenados[:limit], key=revogada) + sorted(ordenados[limit:], key=revogada)
         return ResultadosBusca(ordenados[:limit], confianca, estado)
 
     async def _search_atual(
