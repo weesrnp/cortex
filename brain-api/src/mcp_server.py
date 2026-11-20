@@ -1,4 +1,5 @@
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from typing import List, Optional
 from pathlib import Path
@@ -8,6 +9,7 @@ import difflib
 import json
 import logging
 import math
+import os
 import re
 import time
 import zlib
@@ -64,7 +66,26 @@ REGRAS
 INSTRUCOES = montar_instrucoes(perfil)
 
 logger = logging.getLogger("cortex.mcp")
-mcp = FastMCP(perfil.nome_mcp, instructions=INSTRUCOES)
+
+def seguranca_transporte(hosts_env: Optional[str] = None) -> Optional[TransportSecuritySettings]:
+    """Hosts aceitos no cabeçalho Host/Origin do MCP HTTP.
+
+    Sem `MCP_ALLOWED_HOSTS` devolve None e o FastMCP mantém o padrão (só localhost). Com a variável
+    (lista separada por vírgula, ex. `127.0.0.1:*,192.168.0.10:*`), a proteção contra DNS rebinding continua
+    ligada e só os hosts listados passam: necessário quando a API roda em servidor e o cliente vem de outra máquina.
+    """
+    bruto = os.environ.get("MCP_ALLOWED_HOSTS", "") if hosts_env is None else hosts_env
+    hosts = [h.strip() for h in bruto.split(",") if h.strip()]
+    if not hosts:
+        return None
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=[f"http://{h}" for h in hosts],
+    )
+
+
+mcp = FastMCP(perfil.nome_mcp, instructions=INSTRUCOES, transport_security=seguranca_transporte())
 if hasattr(mcp, "_mcp_server"):  # o FastMCP não recebe versão; sem isto o cliente vê a versão do pacote mcp
     mcp._mcp_server.version = __version__
 # Dicas para o cliente MCP (aprovação/paralelismo): tudo é local (openWorld=False). Gravar com título já existente
