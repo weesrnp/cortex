@@ -186,3 +186,32 @@ def test_fonte_vai_para_o_frontmatter_sem_repetir(tmp_path: Path, monkeypatch):
     for fm in ("---\n---\ncorpo", "---\r\ntags: [y]\r\n---\r\ncorpo"):      # vazio e CRLF: um bloco só
         saida = mcp_server._com_procedencia(fm, "z")
         assert saida.count("---") == 2 and frontmatter.loads(saida).metadata["fonte"] == "z"
+
+
+def _perfil_com_trava():
+    import re
+
+    from src.perfil import Perfil
+    return Perfil(dominio="saúde", fora_do_vault={
+        "titulo": re.compile(r"\bmikrotik\b", re.I), "termos": re.compile(r"\b(vlan|dns|vpn|firewall)\b", re.I),
+        "minimo_termos": 3, "destino": "o cofre TI"})
+
+
+def test_brain_store_recusa_assunto_de_outra_area(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    monkeypatch.setattr(mcp_server, "perfil", _perfil_com_trava())
+    msg = asyncio.run(mcp_server.brain_store("Config MikroTik da UBS", "texto qualquer"))
+    assert msg.startswith("Erro: nada gravado") and "o cofre TI" in msg and "MikroTik" in msg
+    msg = asyncio.run(mcp_server.brain_store("Rede da UBS", "VLAN 10, DNS interno, VPN e firewall novo"))
+    assert "4 termos" in msg
+    assert not list(tmp_path.rglob("*.md"))  # nada foi gravado
+    # nota da área que cita um termo solto grava normalmente
+    msg = asyncio.run(mcp_server.brain_store("Indicador C5", "a unidade ficou sem VPN um dia; não afetou o envio"))
+    assert "sucesso" in msg
+
+
+def test_record_decision_tambem_passa_pela_trava(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    monkeypatch.setattr(mcp_server, "perfil", _perfil_com_trava())
+    msg = asyncio.run(mcp_server.brain_record_decision("MikroTik com MSS clamping", "sim", "nada", "contexto"))
+    assert msg.startswith("Erro: nada gravado")

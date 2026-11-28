@@ -45,3 +45,12 @@ metadados:
 # limiares:
 #   auto_link_threshold: 0.70
 #   low_confidence_threshold: 0.62
+
+# Trava por assunto (opcional): o brain_store e o brain_record_decision recusam nota de outra área. Barra se o título
+# cita um termo de `titulo` ou se o texto usa `minimo_termos` termos DIFERENTES de `termos` (regex, sem diferenciar
+# maiúsculas). Meça nos seus cofres antes: nenhuma nota da área deve cair.
+# fora_do_vault:
+#   destino: 'o cofre pessoal'
+#   titulo: '\b(receita|viagem|academia)\b'
+#   termos: '\b(receita|ingredientes|forno|passagem|hotel|treino)\b'
+#   minimo_termos: 4

@@ -535,8 +535,13 @@ _RE_BAD_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')  # proibidos no Windows/
 
 
 async def _write_note(title: str, content: str, folder: str, auto_link: bool = True) -> str:
-    """Grava nota .md dentro do vault; recusa pasta que escape dele; anexa links sugeridos. CPF e CNS válidos no
-    título ou no texto são mascarados antes (dado nominal não entra no vault, só a explicação)."""
+    """Grava nota .md dentro do vault; recusa pasta que escape dele e assunto de outra área (`fora_do_vault` do
+    perfil); anexa links sugeridos. CPF e CNS válidos no título ou no texto são mascarados antes (dado nominal não
+    entra no vault, só a explicação)."""
+    fora = perfil.motivo_fora_do_vault(title, content)
+    if fora:  # trava por assunto: regra que só existe em texto os agentes não seguem sempre
+        return (f"Erro: nada gravado, {fora}. Este vault é só de {perfil.dominio}; grave isto em "
+                f"{perfil.fora_do_vault['destino']}. Se a nota é mesmo desta área, reescreva sem os termos da outra.")
     if mascarar_gravacao(title)[1]:  # o nome do arquivo com a máscara juntaria pacientes diferentes num arquivo só
         return "Erro: nada gravado, o título tem CPF ou CNS. Use um título sem documento (o texto pode citar o caso)."
     content, n_texto = mascarar_gravacao(content)

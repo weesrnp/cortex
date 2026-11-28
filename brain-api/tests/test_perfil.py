@@ -54,3 +54,22 @@ def test_limiar_do_perfil_nao_vence_variavel_de_ambiente(monkeypatch):
 def test_limiar_desconhecido_para():
     with pytest.raises(ValueError):
         aplicar_limiares(Perfil(nome="t", limiares={"limiar_inventado": 1.0}), Settings())
+
+
+def test_fora_do_vault_do_perfil(tmp_path):
+    (tmp_path / "area").mkdir()
+    (tmp_path / "area" / "perfil.yaml").write_text(
+        "fora_do_vault:\n  titulo: 'zabbix'\n  termos: '(vlan|dns)'\n  minimo_termos: 2\n  destino: cofre TI\n",
+        encoding="utf-8")
+    p = carregar_perfil("area", str(tmp_path))
+    assert p.motivo_fora_do_vault("Alertas do ZABBIX", "") == 'o título cita "ZABBIX"'
+    assert p.motivo_fora_do_vault("Rede", "VLAN e DNS") == "o texto usa 2 termos de outra área (dns, vlan)"
+    assert p.motivo_fora_do_vault("Rede", "VLAN, VLAN e vlan") is None  # termo repetido conta uma vez
+    assert Perfil().motivo_fora_do_vault("Zabbix", "vlan dns") is None   # sem regra, grava tudo
+
+
+def test_fora_do_vault_com_chave_desconhecida_para(tmp_path):
+    (tmp_path / "area").mkdir()
+    (tmp_path / "area" / "perfil.yaml").write_text("fora_do_vault:\n  pastas: [x]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="pastas"):
+        carregar_perfil("area", str(tmp_path))

@@ -36,6 +36,21 @@ class Perfil:
     limiares: Dict[str, float] = field(default_factory=dict)
     decisao: dict = field(default_factory=dict)
     vigencia: Dict[str, List[str]] = field(default_factory=lambda: {k: list(v) for k, v in VIGENCIA_PADRAO.items()})
+    fora_do_vault: dict = field(default_factory=dict)  # titulo / termos (regex compilada), minimo_termos, destino
+
+    def motivo_fora_do_vault(self, titulo: str, texto: str) -> Optional[str]:
+        """Por que a nota não é deste vault (assunto de outra área), ou None. Título com termo da outra área, ou
+        texto com `minimo_termos` termos DIFERENTES dela (um termo solto é comum em nota da área). Sem regra = None."""
+        regra = self.fora_do_vault
+        if not regra:
+            return None
+        if regra.get("titulo") and (m := regra["titulo"].search(titulo)):
+            return f'o título cita "{m.group(0)}"'
+        if regra.get("termos"):
+            achados = sorted({m.group(0).lower() for m in regra["termos"].finditer(texto)})
+            if len(achados) >= regra["minimo_termos"]:
+                return f"o texto usa {len(achados)} termos de outra área ({', '.join(achados[:8])})"
+        return None
 
     def perguntas(self, conjunto: str) -> List[Tuple[str, object]]:
         """[(pergunta, alvo)] de perguntas.yaml; alvo com mais de uma nota aceita vira tupla. Conjunto ausente = []."""
@@ -89,6 +104,17 @@ def carregar_perfil(nome: str, base: str) -> Perfil:
         p.vigencia[campo] = [str(c) for c in (chaves if isinstance(chaves, list) else [chaves])]
     p.regras = [str(r) for r in cfg.get("regras") or []]
     p.pastas_oficiais = [str(r) for r in cfg.get("pastas_oficiais") or []]
+    fora = cfg.get("fora_do_vault") or {}
+    if fora:
+        desconhecidas = set(fora) - {"titulo", "termos", "minimo_termos", "destino"}
+        if desconhecidas:
+            raise ValueError(f"fora_do_vault do perfil '{nome}': chave desconhecida {sorted(desconhecidas)}")
+        p.fora_do_vault = {
+            "titulo": re.compile(fora["titulo"], re.IGNORECASE) if fora.get("titulo") else None,
+            "termos": re.compile(fora["termos"], re.IGNORECASE) if fora.get("termos") else None,
+            "minimo_termos": int(fora.get("minimo_termos", 8)),
+            "destino": str(fora.get("destino") or "outro cofre"),
+        }
     return p
 
 
