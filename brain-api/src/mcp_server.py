@@ -842,11 +842,12 @@ async def brain_list(tag: Optional[str] = None, folder: Optional[str] = None, li
 async def brain_consolidar(secoes: Optional[List[str]] = None, limite: int = 10, dias: int = 30) -> str:
     """
     Relatório de manutenção da memória (só leitura): quase duplicatas, notas órfãs, links quebrados, lacunas (buscas
-    sem resposta e feedback "não serviu"), inbox a triar, notas mais úteis e notas sinalizadas (desatualizada/errada).
+    sem resposta e feedback "não serviu"), inbox a triar, notas mais úteis, notas sinalizadas (desatualizada/errada),
+    notas de agente sem revisão humana e notas vencidas (ambas ordenadas pelo uso nas buscas).
     Use de tempos em tempos ou antes de reorganizar uma pasta; quem junta, liga ou apaga notas é você, no vault
     (brain_store), nunca o banco.
-    secoes: subconjunto de ["duplicatas", "orfas", "quebrados", "lacunas", "inbox", "uteis", "sinalizadas"]
-    (padrão: todas).
+    secoes: subconjunto de ["duplicatas", "orfas", "quebrados", "lacunas", "inbox", "uteis", "sinalizadas",
+    "sem_revisao", "vencidas"] (padrão: todas).
     limite: itens por seção (padrão 10, máximo 50). dias: janela das lacunas (padrão 30).
     """
     validas = [s for s in (secoes or consolidacao.SECOES) if s in consolidacao.SECOES]

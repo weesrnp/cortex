@@ -13,6 +13,9 @@ Só leitura. Seções:
   sinalizadas notas que o feedback marcou como desatualizada ou errada cujo conteúdo no vault ainda é o da hora do
               aviso (hash do corpo, sem frontmatter) e sem "resolvida" depois (ideia do ai-memory: sinal stale/wrong
               vale para a versão atual da página e alimenta o lint)
+  sem_revisao notas geradas por agente (gerado_por não começa com human:) sem revisão humana válida, ordenadas
+              pelo uso no search_log
+  vencidas    notas com stale_after vencido (vencida_em <= agora), ordenadas pelo uso no search_log
 Usado pelo MCP (brain_consolidar) e pelo REST (/consolidar)."""
 import hashlib
 import re
@@ -24,7 +27,7 @@ from .config import perfil
 from .search import mask_pii
 
 LIMIAR_DUPLICATA = 0.98  # fichas: faixa ≥ 0,98 tinha 11 pares em 2026-10-06, quase todos cópia (page/page_final/fetch)
-SECOES = ("duplicatas", "orfas", "quebrados", "lacunas", "inbox", "uteis", "sinalizadas")
+SECOES = ("duplicatas", "orfas", "quebrados", "lacunas", "inbox", "uteis", "sinalizadas", "sem_revisao", "vencidas")
 PROBLEMAS = ("desatualizada", "errada")  # search_feedback.problema
 RESOLVIDA = "resolvida"                   # encerra os avisos anteriores (nota que não se edita: PDF, nota oficial)
 _RE_FM = re.compile(r"\A---[ \t]*\r?\n.*?^---[ \t]*\r?\n", re.S | re.M)
@@ -144,6 +147,40 @@ WHERE f.problema IN ('desatualizada', 'errada')
 ORDER BY f.created_at DESC, f.id DESC;
 """
 
+_CTE_USO_BUSCAS = """
+WITH uso AS (
+    SELECT elem->>'file_path' AS file_path, count(DISTINCT l.id) AS buscas
+    FROM search_log l
+    CROSS JOIN LATERAL jsonb_array_elements(l.resultados) AS elem
+    WHERE elem->>'file_path' IS NOT NULL
+    GROUP BY elem->>'file_path'
+)
+"""
+
+SQL_SEM_REVISAO = _CTE_USO_BUSCAS + """
+SELECT n.file_path, n.gerado_por, n.gerado_em, n.revisao_humana_em, coalesce(u.buscas, 0) AS buscas
+FROM notes n
+LEFT JOIN uso u ON u.file_path = n.file_path
+WHERE n.file_path NOT LIKE %(fora)s
+  AND n.gerado_por IS NOT NULL
+  AND n.gerado_por <> ''
+  AND left(n.gerado_por, 6) <> 'human:'
+  AND (n.revisao_humana_em IS NULL OR n.revisao_humana_em < n.gerado_em)
+ORDER BY buscas DESC, n.revisao_humana_em ASC NULLS FIRST, n.file_path
+LIMIT %(limite)s;
+"""
+
+SQL_VENCIDAS = _CTE_USO_BUSCAS + """
+SELECT n.file_path, n.vencida_em, coalesce(u.buscas, 0) AS buscas
+FROM notes n
+LEFT JOIN uso u ON u.file_path = n.file_path
+WHERE n.file_path NOT LIKE %(fora)s
+  AND n.vencida_em IS NOT NULL
+  AND n.vencida_em <= now()
+ORDER BY buscas DESC, n.vencida_em ASC, n.file_path
+LIMIT %(limite)s;
+"""
+
 
 def agrupar_sinalizadas(linhas: List[tuple], hash_atual) -> List[tuple]:
     """(caminho, problema, hash, data, comentário), mais novas primeiro → [(caminho, problema, vezes, última,
@@ -171,6 +208,8 @@ class Relatorio:
     inbox: List[tuple] = field(default_factory=list)        # (caminho, data)
     uteis: List[tuple] = field(default_factory=list)        # (caminho, vezes)
     sinalizadas: List[tuple] = field(default_factory=list)  # (caminho, problema, vezes, última, comentário)
+    sem_revisao: List[tuple] = field(default_factory=list)  # (caminho, gerado_por, gerado_em, revisao_humana_em, buscas)
+    vencidas: List[tuple] = field(default_factory=list)     # (caminho, vencida_em, buscas)
 
 
 async def gerar(cur, secoes: Optional[List[str]] = None, limite: int = 10, dias: int = 30,
@@ -203,6 +242,12 @@ async def gerar(cur, secoes: Optional[List[str]] = None, limite: int = 10, dias:
         await cur.execute(SQL_SINALIZADAS)
         rel.sinalizadas = agrupar_sinalizadas(await cur.fetchall(),
                                               lambda c: hash_conteudo(vault_path, c))[:limite]
+    if "sem_revisao" in secoes:
+        await cur.execute(SQL_SEM_REVISAO, p)
+        rel.sem_revisao = [tuple(r) for r in await cur.fetchall()]
+    if "vencidas" in secoes:
+        await cur.execute(SQL_VENCIDAS, p)
+        rel.vencidas = [tuple(r) for r in await cur.fetchall()]
     return rel
 
 
@@ -264,6 +309,25 @@ def formatar(rel: Relatorio, secoes: Optional[List[str]] = None, limite: int = 1
                    "ligue as duas e encerre o aviso com brain_feedback(nº, util=False, nota=..., problema=\"resolvida\").")
         out += [f"- `{c}` · {pb} · {v}× · {d}{f' · {mask_pii(m)}' if m else ''}"
                 for c, pb, v, d, m in rel.sinalizadas] or ["- nenhuma"]
+    if "sem_revisao" in secoes:
+        out.append(f"\n## Notas de agente sem revisão humana ({len(rel.sem_revisao)})")
+        out.append("Confira o conteúdo no vault; só registre revisão humana com brain_revisar(titulo, revisor) "
+                   "quando o usuário pedir explicitamente.")
+        out += [
+            f"- `{c}` · {mask_pii(por)}{f' em {em.date()}' if em else ''} · {b}× em buscas"
+            + (" · revisão anterior à última edição" if rev else "")
+            for c, por, em, rev, b in rel.sem_revisao
+        ] or ["- nenhuma"]
+    if "vencidas" in secoes:
+        out.append(f"\n## Notas vencidas ({len(rel.vencidas)})")
+        out.append("Confira se a informação ainda vale. Se valer, renove `stale_after: AAAA-MM-DD` no frontmatter; "
+                   "se mudou, corrija o texto ou revogue (`revogada_em` / `substituida_por`).")
+        out += [
+            f"- `{c}` · "
+            + ("stale_after ilegível" if v and v.year <= 1970 else f"vencida em {v.date()}")
+            + f" · {b}× em buscas"
+            for c, v, b in rel.vencidas
+        ] or ["- nenhuma"]
     return "\n".join(out)
 
 
@@ -282,4 +346,9 @@ def como_dict(rel: Relatorio) -> Dict[str, list]:
         "uteis": [{"nota": c, "vezes": v} for c, v in rel.uteis],
         "sinalizadas": [{"nota": c, "problema": pb, "vezes": v, "ultima": str(d),
                          "comentario": mask_pii(m) if m else None} for c, pb, v, d, m in rel.sinalizadas],
+        "sem_revisao": [{"nota": c, "gerado_por": mask_pii(por), "gerado_em": str(em.date()) if em else None,
+                         "revisao_humana_em": str(rev.date()) if rev else None, "buscas": b}
+                        for c, por, em, rev, b in rel.sem_revisao],
+        "vencidas": [{"nota": c, "vencida_em": str(v.date()) if v else None, "buscas": b}
+                     for c, v, b in rel.vencidas],
     }
