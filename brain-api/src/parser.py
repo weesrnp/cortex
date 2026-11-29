@@ -135,7 +135,7 @@ def _confianca(fm: dict, caminho: str, meta: dict) -> dict:
     if not isinstance(eventos, list):
         eventos = [eventos]
     nivel = "unverified"
-    revisao_anterior = False
+    revisao_anterior = None
     for evento in eventos:
         ator = _ator(evento)
         instante = _instante_okf(evento.get("at")) if isinstance(evento, dict) else None
@@ -144,8 +144,8 @@ def _confianca(fm: dict, caminho: str, meta: dict) -> dict:
             continue
         humana = ator.startswith("human:")
         if gerado_por is not None and (gerado_em is None or instante < gerado_em):
-            if humana and gerado_em is not None:
-                revisao_anterior = True
+            if humana and gerado_em is not None and (revisao_anterior is None or instante > revisao_anterior):
+                revisao_anterior = instante
             continue
         if humana:
             if revisao_humana_em is None or instante > revisao_humana_em:
@@ -155,6 +155,7 @@ def _confianca(fm: dict, caminho: str, meta: dict) -> dict:
             nivel = "machine-confirmed"
     if revisao_anterior and revisao_humana_em is None:
         meta["okf_revisao_humana_anterior"] = True
+        meta["okf_revisao_humana_anterior_em"] = revisao_anterior.date().isoformat()
 
     vencida_em = None
     stale_after = fm.get("stale_after")

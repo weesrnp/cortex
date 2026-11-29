@@ -314,6 +314,7 @@ def render_resultados(query: str, resultados: List[SearchResult], scores: Dict[i
             secao += f" · <b>revogada</b> (RRF × {settings.revogada_peso:g}){nova}"
         elif r.vigencia == "futura":
             secao += f" · <b>vigente a partir de {r.vigente_desde.isoformat()}</b>"
+        secao += "".join(f" · <b>{_txt(aviso)}</b>" for aviso in r.avisos_confianca)
         cards.append(f"""
 <article class="res" data-nota="{r.note_id}">
   <header>

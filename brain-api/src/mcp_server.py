@@ -17,8 +17,8 @@ import yaml
 from yaml.events import CollectionEndEvent, CollectionStartEvent, MappingEndEvent, MappingStartEvent, ScalarEvent
 
 from .database import db
-from .search import (HybridSearchEngine, SQL_VIGENCIA, estado_vigencia, hoje, mask_pii, mascarar_gravacao,
-                     is_low_confidence, max_similarity, log_search)
+from .search import (HybridSearchEngine, SQL_VIGENCIA, confianca_da_nota, estado_vigencia, hoje, mask_pii,
+                     mascarar_gravacao, is_low_confidence, max_similarity, log_search)
 from .embeddings import OllamaEmbeddingClient
 from .config import perfil, settings
 from .graph import GraphEngine
@@ -46,6 +46,10 @@ COMO USAR (fluxo recomendado)
    tem o assunto: não invente a partir dos trechos; reformule uma vez ou diga que o vault não cobre.
    Veio "⚠ REVOGADA"? A nota não vale mais (a busca já a rebaixa): responda pela nota de "Vale [[...]]".
    Para revogar uma nota, ponha no frontmatter dela revogada_em: AAAA-MM-DD e substituida_por: "[[Nota nova]]".
+   “⚠ SEM REVISÃO HUMANA” indica que a nota tem autoria não humana e aguarda conferência.
+   “⚠ REVISADA ANTES DA ÚLTIMA MUDANÇA” indica que a pessoa conferiu uma versão anterior. Confira a fonte antes de usar
+   a versão atual. Notas sem autoria registrada ficam sem aviso de revisão. Com “⚠ VENCIDA”, confira se a informação
+   continua válida, inclusive quando a data de validade estiver ilegível.
 5. Resultado ruim? Reformule com termos técnicos{exemplo}
    ou restrinja com include_folders.
 6. Antes de propor uma abordagem técnica, veja se já foi decidida:
@@ -139,9 +143,11 @@ async def brain_search(
         meta_str = f" | Metadados: {meta}" if meta else ""
         links_str = f"\n  - Conexões: {', '.join(r.outlinks[:4])}" if r.outlinks else ""
         sim = f" · sim {r.similarity:.2f}" if r.similarity is not None else ""
+        avisos = "".join(linha + "\n" for linha in r.avisos_confianca)
         output.append(
             f"### [{r.rrf_score:.3f}{sim}] {r.title}\n"
             f"{_aviso_vigencia(r.vigencia, r.vigente_desde, r.revogada_em, r.substituida_por)}"
+            f"{avisos}"
             f"Seção: {r.heading_hierarchy} | Arquivo: {r.file_path}{meta_str}\n\n"
             f"{r.content}\n"
             f"{links_str}"
@@ -242,11 +248,16 @@ async def brain_recall(title: str) -> str:
                 return f"'{title}' casa com {len(rows)} notas; chame brain_recall com um destes títulos:\n{cands}"
 
             note_id, file_path, clean_title = rows[0]
-            await cur.execute("SELECT content FROM chunks WHERE note_id = %s ORDER BY chunk_index ASC;", (note_id,))
-            chunks = [r[0] for r in await cur.fetchall()]
+            await cur.execute("SELECT content, metadata FROM chunks WHERE note_id = %s ORDER BY chunk_index ASC;", (note_id,))
+            chunks = await cur.fetchall()
             await cur.execute(SQL_VIGENCIA, ([note_id],))
-            _, ini, fim, nova = await cur.fetchone() or (None, None, None, None)  # nota saiu no meio da leitura
-            aviso = _aviso_vigencia(estado_vigencia(ini, fim, nova, hoje()), ini, fim, nova)
+            dados = await cur.fetchone()
+            aviso = ""
+            if dados:  # a nota pode sair no meio da leitura
+                _, ini, fim, nova, *confianca = dados
+                aviso = _aviso_vigencia(estado_vigencia(ini, fim, nova, hoje()), ini, fim, nova)
+                selo = confianca_da_nota(*confianca, meta=chunks[0][1] if chunks else None)
+                aviso += "".join(linha + "\n" for linha in selo["avisos_confianca"])
 
             # Outlinks
             await cur.execute("SELECT target_title FROM note_links WHERE source_note_id = %s;", (note_id,))
@@ -274,7 +285,7 @@ async def brain_recall(title: str) -> str:
         f"{aviso + chr(10) if aviso else ''}"
         f"**Conexões Diretas no Grafo:**\n{conexoes_str}\n"
         f"*(Para explorar a vizinhança de 2º grau e nós pontes: `brain_graph('{clean_title}')`)*\n\n"
-        f"{_cortar_recall(mask_pii(chr(10).join(chunks)), clean_title)}"
+        f"{_cortar_recall(mask_pii(chr(10).join(r[0] for r in chunks)), clean_title)}"
     )
 
 
