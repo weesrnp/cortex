@@ -99,7 +99,15 @@ def test_brain_record_decision_tambem_mascara(tmp_path: Path, monkeypatch):
 
 
 def test_sem_documento_nao_muda_nada(tmp_path: Path, monkeypatch):
+    import yaml
+
     monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
     msg = asyncio.run(mcp_server.brain_store("Nota", "Texto da regra sem dado pessoal."))
     assert "mascarado" not in msg
-    assert (tmp_path / "00_Inbox" / "Nota.md").read_text(encoding="utf-8") == "Texto da regra sem dado pessoal."
+    texto = (tmp_path / "00_Inbox" / "Nota.md").read_text(encoding="utf-8")
+    inicio, cabecalho, corpo = texto.split("---\n", 2)
+    assert inicio == ""
+    assert corpo == "Texto da regra sem dado pessoal."
+    dados = yaml.safe_load(cabecalho)
+    assert dados.keys() == {"generated"}
+    assert dados["generated"].keys() == {"by", "at"}

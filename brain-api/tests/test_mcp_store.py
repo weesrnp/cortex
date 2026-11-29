@@ -1,7 +1,12 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import frontmatter
 import pytest
+import yaml
+from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import Implementation
 
 from src import mcp_server
 
@@ -18,9 +23,126 @@ def sem_auto_linker(monkeypatch):
 
 def test_brain_store_writes_inside_vault(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    inicio = datetime.now(timezone.utc)
     msg = asyncio.run(mcp_server.brain_store("Nota/Teste", "conteúdo", folder="00_Inbox"))
-    assert (tmp_path / "00_Inbox" / "Nota-Teste.md").read_text(encoding="utf-8") == "conteúdo"
+    nota = frontmatter.load(tmp_path / "00_Inbox" / "Nota-Teste.md")
+    assert nota.content == "conteúdo"
+    assert nota["generated"]["by"] == f"cortex-mcp/{mcp_server.__version__}"
+    instante = datetime.fromisoformat(nota["generated"]["at"])
+    assert instante.utcoffset() == timedelta(0) and inicio <= instante <= datetime.now(timezone.utc)
     assert "sucesso" in msg
+
+
+def test_autoria_da_sessao_mcp_em_nota_e_decisao(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    nome = 'editor: "São Paulo"'
+
+    async def gravar():
+        cliente = Implementation(name=nome, version="2.1")
+        async with create_connected_server_and_client_session(mcp_server.mcp, client_info=cliente) as sessao:
+            for ferramenta, argumentos in (
+                ("brain_store", {"title": "Nota", "content": "roteiro de leitura"}),
+                ("brain_record_decision", {"topic": "Revisão", "decision": "reler", "rejected": "adiar",
+                                           "rationale": "prazo curto"}),
+            ):
+                resposta = await sessao.call_tool(ferramenta, argumentos)
+                assert not resposta.isError and "sucesso" in resposta.content[0].text
+
+    asyncio.run(gravar())
+    arquivos = list(tmp_path.rglob("*.md"))
+    assert len(arquivos) == 2
+    for arquivo in arquivos:
+        assert frontmatter.load(arquivo)["generated"]["by"] == f"{nome}/2.1"
+
+
+@pytest.mark.parametrize("quebra", ["\n", "\r\n"])
+def test_autoria_preserva_bytes_do_frontmatter_e_do_corpo(tmp_path, monkeypatch, quebra):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    campos = ("# comentário em português\ntags: [um, dois]  # ordem do autor\n"
+              "x-editor: &padrao\n  texto: |-\n    generated: literal\ncopia: *padrao\n")
+    corpo = "\n  # Título\n\n---\nTexto com [[ligação]] e espaços finais.  \n\n"
+    entrada = ("\ufeff---  \n" + campos + "--- \n" + corpo).replace("\n", quebra)
+    asyncio.run(mcp_server.brain_store("Nota", entrada))
+    arquivo = (tmp_path / "00_Inbox/Nota.md").read_bytes()
+    inicio, cabecalho, fim = arquivo.decode().split("---", 2)
+    # O guarda_vault exige que o YAML carregue como dicionário.
+    dados = yaml.safe_load(cabecalho)
+    assert dados["copia"] == {"texto": "generated: literal"}
+    assert isinstance(dados["generated"], dict)
+    assert inicio == "\ufeff" and cabecalho.startswith(("  \n" + campos).replace("\n", quebra))
+    assert fim.encode() == (" \n" + corpo).replace("\n", quebra).encode()
+    assert "nada mudou" in asyncio.run(mcp_server.brain_store("Nota", entrada))
+    assert arquivo == (tmp_path / "00_Inbox/Nota.md").read_bytes()
+
+
+@pytest.mark.parametrize("cabecalho", [
+    "verified:\n  - by: human:x\n    at: '2026-01-01T00:00:00Z'\ntags: [equipe]",
+    "{tags: [equipe], verified: [{by: 'human:x', at: '2026-01-01T00:00:00Z'}]}",
+    "{verified: [{by: 'human:x', at: '2026-01-01T00:00:00Z'}], tags: [equipe]}",
+    "<<: {verified: [{by: 'human:x', at: '2026-01-01T00:00:00Z'}], tags: [equipe]}",
+])
+def test_brain_store_descarta_verified_do_texto(tmp_path, monkeypatch, cabecalho):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    entrada = f"---\n{cabecalho}\n---\nTexto da equipe."
+    for resultado in ("sucesso", "nada mudou"):
+        msg = asyncio.run(mcp_server.brain_store("Nota", entrada))
+        assert resultado in msg and "brain_revisar" in msg and "revisão humana" in msg
+        nota = frontmatter.load(tmp_path / "00_Inbox/Nota.md")
+        assert set(nota.metadata) == {"tags", "generated"}
+        assert nota["tags"] == ["equipe"] and nota.content == "Texto da equipe."
+
+
+@pytest.mark.parametrize("metadados", ["", "---\r\ntags: [nova]\r\nverified: []\r\n---\r\n"])
+def test_reescrita_preserva_revisao_e_extensoes_do_disco(tmp_path, monkeypatch, metadados):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    pasta = tmp_path / "00_Inbox"
+    pasta.mkdir()
+    arquivo = pasta / "Nota.md"
+    revisao = "verified:\r\n  - by: 'human:ana'\r\n    at: '2025-08-02T12:00:00Z'\r\n"
+    extensao = "x-equipe: [sul, norte]   # manter ordem e comentário\r\n"
+    antes = ("---\r\n" + extensao + "generated:\r\n  by: editor/1\r\n"
+             "  at: '2025-08-01T12:00:00Z'\r\n" + revisao + "---\r\nTexto anterior. ").encode()
+    arquivo.write_bytes(antes)
+    corpo = "Texto novo.  \r\n\r\n"
+    msg = asyncio.run(mcp_server.brain_store("Nota", metadados + corpo))
+    assert "Versão anterior guardada" in msg
+    depois = arquivo.read_bytes()
+    dados = frontmatter.loads(depois.decode()).metadata
+    assert dados["verified"] == [{"by": "human:ana", "at": "2025-08-02T12:00:00Z"}]
+    assert dados["generated"]["by"] == f"cortex-mcp/{mcp_server.__version__}"
+    assert datetime.fromisoformat(dados["generated"]["at"]) > datetime.fromisoformat(dados["verified"][0]["at"])
+    assert extensao.encode() in depois and revisao.encode() in depois and depois.endswith(corpo.encode())
+    if metadados:
+        assert dados["tags"] == ["nova"]
+    [versao] = (tmp_path / ".cortex_historico/00_Inbox/Nota.md").glob("*.md")
+    assert versao.read_bytes() == antes
+    assert "nada mudou" in asyncio.run(mcp_server.brain_store("Nota", metadados + corpo))
+    assert arquivo.read_bytes() == depois
+
+
+def test_generated_em_fluxo_e_regravacao_so_de_metadados(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    entrada = ("---\n{tags: [sul], generated: {by: outro/1, at: ontem, x-lote: 7}}  # lote\n"
+               "---\nTexto do lote.  ")
+    asyncio.run(mcp_server.brain_store("Lote", entrada))
+    alvo = tmp_path / "00_Inbox/Lote.md"
+    bruto = alvo.read_bytes()
+    gerado = frontmatter.loads(bruto.decode())["generated"]
+    assert gerado["by"] == f"cortex-mcp/{mcp_server.__version__}" and gerado["x-lote"] == 7
+    assert b"{tags: [sul], generated:" in bruto and b"}  # lote\n---\n" in bruto
+    asyncio.run(mcp_server.brain_store("Lote", entrada.replace("[sul]", "[norte]")))
+    assert alvo.read_bytes() == bruto.replace(b"[sul]", b"[norte]")
+
+
+@pytest.mark.parametrize("cabecalho", ["[lista]", "tags: [incompleta"])
+def test_erro_no_yaml_preserva_arquivo_e_historico(tmp_path, monkeypatch, cabecalho):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    asyncio.run(mcp_server.brain_store("Nota", "Texto da equipe."))
+    alvo = tmp_path / "00_Inbox/Nota.md"
+    antes = alvo.read_bytes()
+    msg = asyncio.run(mcp_server.brain_store("Nota", f"---\n{cabecalho}\n---\nTentativa de alteração"))
+    assert msg.startswith("Erro: nada gravado") and alvo.read_bytes() == antes
+    assert not (tmp_path / ".cortex_historico").exists()
 
 
 def test_brain_store_blocks_path_traversal(tmp_path: Path, monkeypatch):
@@ -123,6 +245,13 @@ def test_auto_linker_filtra_limiar_links_existentes_e_refaz_secao(monkeypatch):
     assert novo.count("Nota_Ja_Linkada") == 1                        # não repete link que o texto já tem
     assert calls[0][1] == "00_Inbox/Titulo.md"                       # exclui a própria nota
 
+    original = "Texto sem normalizar espaços.  \r\n\r\n"
+    com_conexoes, n = asyncio.run(real("Titulo", original, "Titulo.md"))
+    assert n == 3 and com_conexoes.startswith(original)
+    assert asyncio.run(real("Titulo", com_conexoes, "Titulo.md")) == (com_conexoes, n)
+    rows.clear()
+    assert asyncio.run(real("Titulo", com_conexoes, "Titulo.md")) == (original, 0)
+
 
 def test_auto_linker_falhando_nao_impede_gravacao(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
@@ -131,7 +260,7 @@ def test_auto_linker_falhando_nao_impede_gravacao(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(mcp_server, "_with_auto_links", quebra)
     msg = asyncio.run(mcp_server.brain_store("Nota", "conteúdo"))
     assert "sucesso" in msg
-    assert (tmp_path / "00_Inbox" / "Nota.md").read_text(encoding="utf-8") == "conteúdo"
+    assert frontmatter.load(tmp_path / "00_Inbox" / "Nota.md").content == "conteúdo"
 
 
 def test_sobrescrever_guarda_versao_anterior_e_historico_mostra_o_diff(tmp_path: Path, monkeypatch):
@@ -139,10 +268,11 @@ def test_sobrescrever_guarda_versao_anterior_e_historico_mostra_o_diff(tmp_path:
     com ponto: o indexador ignora); gravar o mesmo conteúdo não cria versão."""
     monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
     asyncio.run(mcp_server.brain_store("Nota", "linha velha\n", folder="05_Pasta"))
+    original = (tmp_path / "05_Pasta" / "Nota.md").read_bytes()
     assert "nada mudou" in asyncio.run(mcp_server.brain_store("Nota", "linha velha\n", folder="05_Pasta"))
     msg = asyncio.run(mcp_server.brain_store("Nota", "linha nova\n", folder="05_Pasta"))
     [versao] = (tmp_path / ".cortex_historico" / "05_Pasta" / "Nota.md").glob("*.md")
-    assert versao.read_text(encoding="utf-8") == "linha velha\n"
+    assert versao.read_bytes() == original
     assert "Versão anterior guardada" in msg and ".cortex_historico/05_Pasta/Nota.md/" in msg
 
     monkeypatch.setattr(mcp_server, "db", _DBSoCursor)
@@ -173,18 +303,19 @@ class _DBSoCursor:
 
 
 def test_fonte_vai_para_o_frontmatter_sem_repetir(tmp_path: Path, monkeypatch):
-    import frontmatter
     monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
     fonte = 'Portaria "3.493/2024" em C:\\Users\\x\\portaria.pdf'               # aspas e barra invertida
     asyncio.run(mcp_server.brain_store("A", "texto", fonte=fonte))
     nota = frontmatter.loads((tmp_path / "00_Inbox" / "A.md").read_text(encoding="utf-8"))
     assert nota.metadata["fonte"] == fonte and nota.content == "texto"     # YAML válido, valor intacto
-    com_fm = mcp_server._com_procedencia("---\ntags: [x]\nfonte: \"velha\"\n---\ncorpo", "nova")
+    asyncio.run(mcp_server.brain_store("B", "---\ntags: [x]\nfonte: \"velha\"\n---\ncorpo", fonte="nova"))
+    com_fm = (tmp_path / "00_Inbox/B.md").read_text(encoding="utf-8")
     meta = frontmatter.loads(com_fm)
     assert meta.metadata["tags"] == ["x"] and meta.metadata["fonte"] == "nova" and meta.content == "corpo"
     assert com_fm.count("fonte:") == 1
     for fm in ("---\n---\ncorpo", "---\r\ntags: [y]\r\n---\r\ncorpo"):      # vazio e CRLF: um bloco só
-        saida = mcp_server._com_procedencia(fm, "z")
+        asyncio.run(mcp_server.brain_store("C", fm, fonte="z"))
+        saida = (tmp_path / "00_Inbox/C.md").read_text(encoding="utf-8")
         assert saida.count("---") == 2 and frontmatter.loads(saida).metadata["fonte"] == "z"
 
 
@@ -201,7 +332,7 @@ def test_brain_store_recusa_assunto_de_outra_area(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
     monkeypatch.setattr(mcp_server, "perfil", _perfil_com_trava())
     msg = asyncio.run(mcp_server.brain_store("Config MikroTik da UBS", "texto qualquer"))
-    assert msg.startswith("Erro: nada gravado") and "o cofre TI" in msg and "MikroTik" in msg
+    assert msg.startswith("Erro: nada gravado") and "Grave isto no destino: o cofre TI" in msg and "MikroTik" in msg
     msg = asyncio.run(mcp_server.brain_store("Rede da UBS", "VLAN 10, DNS interno, VPN e firewall novo"))
     assert "4 termos" in msg
     assert not list(tmp_path.rglob("*.md"))  # nada foi gravado
