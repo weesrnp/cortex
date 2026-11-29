@@ -116,6 +116,10 @@ def test_aviso_do_mcp():
     assert "a partir de 2027-01-01" in _aviso_vigencia("futura", date(2027, 1, 1), None, None)
 
 
+def test_aviso_revogada_sem_data():
+    assert _aviso_vigencia("revogada", None, date.min, None) == "⚠ REVOGADA: não use como regra atual.\n"
+
+
 def test_hoje_usa_o_fuso_configurado(monkeypatch):
     from datetime import datetime, timezone
     from zoneinfo import ZoneInfo

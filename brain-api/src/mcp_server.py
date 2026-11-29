@@ -1,18 +1,20 @@
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 from pathlib import Path
 from collections import Counter
-from datetime import date
+from datetime import date, datetime, timezone
 import difflib
-import json
 import logging
 import math
 import os
 import re
 import time
 import zlib
+
+import yaml
+from yaml.events import CollectionEndEvent, CollectionStartEvent, MappingEndEvent, MappingStartEvent, ScalarEvent
 
 from .database import db
 from .search import (HybridSearchEngine, SQL_VIGENCIA, estado_vigencia, hoje, mask_pii, mascarar_gravacao,
@@ -160,7 +162,7 @@ def _aviso_vigencia(estado, vigente_desde, revogada_em, substituida_por) -> str:
     """Linha de aviso (com quebra) para nota revogada ou ainda não vigente; "" quando a nota vale."""
     nova = f" Vale [[{mask_pii(substituida_por)}]]: leia com brain_recall." if substituida_por else ""
     if estado == "revogada":
-        quando = f" em {revogada_em.isoformat()}" if revogada_em else ""
+        quando = f" em {revogada_em.isoformat()}" if revogada_em not in (None, date.min) else ""
         return f"⚠ REVOGADA{quando}: não use como regra atual.{nova}\n"
     if estado == "futura":
         return f"⚠ AINDA NÃO VIGENTE: vale a partir de {vigente_desde.isoformat()}.\n"
@@ -419,9 +421,7 @@ async def brain_store(title: str, content: str, folder: str = "00_Inbox", auto_l
     motivo = texto_ruim(content)
     if motivo:
         return f"Erro: nada gravado, o conteúdo {motivo}. Grave o texto da nota, não uma mensagem de erro ou repetição."
-    if fonte:
-        content = _com_procedencia(content, fonte)
-    return await _write_note(title, content, folder, auto_link)
+    return await _write_note(title, content, folder, auto_link, fonte)
 
 
 # Porta de qualidade antes de gravar (A4 do ai-memory: chars mínimos, entropia, repetição). Calibrada nas 577 notas do
@@ -459,19 +459,182 @@ def texto_ruim(content: str) -> Optional[str]:
     return None
 
 
-def _com_procedencia(content: str, fonte: str) -> str:
-    """Frontmatter ganha fonte e gravado_em (metadados [source; added] do AgentMemoryRepo). O parser não indexa o
-    frontmatter: a procedência não mexe na busca."""
-    fonte = json.dumps(" ".join(fonte.split()), ensure_ascii=False)  # string JSON = escalar YAML válido (\\ e ")
-    campos = f"fonte: {fonte}\ngravado_em: {date.today().isoformat()}\n"
-    m = _RE_FM_BLOCO.match(content)
-    if not m:
-        return f"---\n{campos}---\n{content}"
-    corpo = re.sub(r"(?m)^(fonte|gravado_em):.*\r?\n", "", m.group(1))  # regravação substitui, não repete
-    return f"---\n{corpo}{campos}---\n{content[m.end():]}"
+_RE_FM_BLOCO = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.S | re.M)
 
 
-_RE_FM_BLOCO = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*\r?\n", re.S | re.M)  # aceita vazio e CRLF
+class _CampoYaml(NamedTuple):
+    chave: int
+    valor: int
+    fim: int
+
+
+class _Cabecalho:
+    """Posições no YAML original. Assim, alterar um campo não reformata comentários, listas ou o Markdown."""
+
+    def __init__(self, nota: str):
+        bloco = _RE_FM_BLOCO.match(nota)
+        quebra = re.search(r"\r?\n", nota)
+        self.quebra = quebra[0] if quebra else "\n"
+        self.presente = bloco is not None
+        if bloco:
+            self.abertura, self.texto = nota[:bloco.start(1)], bloco[1]
+            self.fecho, self.corpo = nota[bloco.end(1):bloco.end()], nota[bloco.end():]
+        else:
+            bom = "\ufeff" if nota.startswith("\ufeff") else ""
+            self.abertura, self.fecho = bom + "---" + self.quebra, "---" + self.quebra
+            self.texto, self.corpo = "", nota.removeprefix("\ufeff")
+        self.dados = yaml.safe_load(self.texto)
+        self.campos = {}
+        self.fluxo = False
+        self.recuo = 0
+        self.insercao = len(self.texto)
+        eventos = iter(yaml.parse(self.texto))
+        raiz = next((e for e in eventos if isinstance(e, (CollectionStartEvent, ScalarEvent))), None)
+        if raiz is None:  # cabeçalho vazio ou só com comentários
+            self.dados = {}
+            return
+        if not isinstance(raiz, MappingStartEvent):
+            raise ValueError("o frontmatter precisa ser um mapa YAML")
+        self.fluxo = raiz.flow_style
+        self.recuo = raiz.start_mark.column
+        for chave in eventos:
+            if isinstance(chave, MappingEndEvent):
+                if self.fluxo:
+                    self.insercao = chave.start_mark.index  # antes de }
+                break
+            if not isinstance(chave, ScalarEvent) or chave.value in self.campos:
+                raise ValueError("chave composta ou repetida no frontmatter")
+            valor = next(eventos)
+            fim = valor.end_mark.index
+            nivel = 1 if isinstance(valor, CollectionStartEvent) else 0
+            while nivel:
+                item = next(eventos)
+                if isinstance(item, CollectionStartEvent):
+                    nivel += 1
+                elif isinstance(item, CollectionEndEvent):
+                    nivel -= 1
+                # O fim virtual de um mapa/lista em bloco já aponta para os comentários ou a próxima chave.
+                if item.start_mark.index != item.end_mark.index:
+                    fim = item.end_mark.index
+            self.campos[chave.value] = _CampoYaml(chave.start_mark.index, valor.start_mark.index, fim)
+
+    def fim_da_linha(self, campo: _CampoYaml) -> int:
+        # Um escalar literal já inclui a quebra final. Nos demais campos, inclui também o comentário em linha.
+        if self.texto[:campo.fim].endswith("\n"):
+            return campo.fim
+        return self.texto.index("\n", campo.fim) + 1
+
+    def sem_verified(self) -> "_Cabecalho":
+        """Retira a revisão recebida sem reserializar o restante da nota."""
+        campo = self.campos.get("verified")
+        texto = self.texto
+        if campo:
+            if self.fluxo:
+                inicio, fim = campo.chave, campo.fim
+                # Em {a: 1, verified: ..., b: 2}, retire também a vírgula que separa o próximo campo.
+                virgula = re.match(r"(?:\s|#[^\r\n]*\r?\n)*,", texto[fim:])
+                if virgula:
+                    pos = fim + virgula.end() - 1
+                    texto = texto[:pos] + texto[pos + 1:]
+            else:
+                inicio = texto.rfind("\n", 0, campo.chave) + 1
+                fim = self.fim_da_linha(campo)
+            texto = texto[:inicio] + texto[fim:]
+        limpo = _Cabecalho(self.abertura + texto + self.fecho + self.corpo)
+        if "verified" in limpo.dados and "<<" in limpo.campos:
+            # Uma mescla YAML (<<) também pode fornecer verified, inclusive por um alias.
+            mescla = limpo.campos["<<"]
+            herdados = {k: v for k, v in limpo.dados.items() if k not in limpo.campos and k != "verified"}
+            valor = yaml.safe_dump(herdados, allow_unicode=True, default_flow_style=True, sort_keys=False,
+                                   width=float("inf")).rstrip("\n")
+            if texto[mescla.valor:mescla.fim].endswith("\n"):
+                valor += limpo.quebra
+            texto = texto[:mescla.valor] + valor + texto[mescla.fim:]
+            limpo = _Cabecalho(self.abertura + texto + self.fecho + self.corpo)
+        if limpo.dados != {k: v for k, v in self.dados.items() if k != "verified"}:
+            raise ValueError("não foi possível isolar o campo verified")
+        return limpo
+
+    def mesclar(self, dados: dict, anterior: "_Cabecalho", corpo: str) -> str:
+        def em_fluxo(valor):
+            return yaml.safe_dump(valor, allow_unicode=True, default_flow_style=True, sort_keys=False,
+                                  width=float("inf")).removesuffix("\n").removesuffix("\n...")
+
+        edicoes = []
+        novos = []
+        for chave, valor in dados.items():
+            if chave in self.dados and self.dados[chave] == valor:
+                continue
+            campo = self.campos.get(chave)
+            herdado = anterior.campos.get(chave)
+            if (herdado and not self.fluxo and not anterior.fluxo and self.recuo == anterior.recuo
+                    and valor == anterior.dados[chave]):
+                trecho = anterior.texto[herdado.chave:anterior.fim_da_linha(herdado)]
+                if campo:
+                    edicoes.append((campo.chave, self.fim_da_linha(campo), trecho))
+                else:
+                    novos.append(" " * self.recuo + trecho)
+                continue
+            if campo:
+                antes, fim = campo.valor, campo.fim
+                trecho = em_fluxo(valor)
+                if antes == fim and self.texto[:antes].endswith(":"):
+                    trecho = " " + trecho
+                if self.texto[antes:fim].endswith("\n"):
+                    trecho += self.quebra
+                edicoes.append((antes, fim, trecho))
+            else:
+                par = em_fluxo({chave: valor})[1:-1]
+                novos.append(par if self.fluxo else " " * self.recuo + par + self.quebra)
+        if novos:
+            if self.fluxo:
+                prefixo = ", " if self.campos and not self.texto[:self.insercao].rstrip().endswith(",") else ""
+                extra = prefixo + ", ".join(novos)
+            else:
+                extra = "".join(novos)
+            edicoes.append((self.insercao, self.insercao, extra))
+        texto = self.texto
+        for inicio, fim, trecho in sorted(edicoes, reverse=True):
+            texto = texto[:inicio] + trecho + texto[fim:]
+        if yaml.safe_load(texto) != dados:
+            raise ValueError("não foi possível preservar os campos do frontmatter")
+        separador = self.quebra if corpo and not self.fecho.endswith("\n") else ""
+        return self.abertura + texto + self.fecho + separador + corpo
+
+
+def _ator_mcp() -> str:
+    try:
+        parametros = mcp.get_context().session.client_params
+    except ValueError:  # chamada direta, sem sessão MCP
+        parametros = None
+    cliente = parametros.clientInfo if parametros else None
+    if cliente and cliente.name.strip() and cliente.version.strip():
+        return f"{cliente.name.strip()}/{cliente.version.strip()}"
+    return f"cortex-mcp/{__version__}"
+
+
+def _com_autoria(content: str, anterior: str, fonte: Optional[str]) -> tuple[str, bool]:
+    novo, antigo = _Cabecalho(content), _Cabecalho(anterior)
+    recebeu_verified = "verified" in novo.dados
+    if recebeu_verified and "verified" not in antigo.dados:
+        novo = novo.sem_verified()
+    base = antigo if antigo.presente and not novo.presente else novo
+    dados = antigo.dados | novo.dados
+    if fonte:
+        dados.update(fonte=" ".join(fonte.split()), gravado_em=date.today())
+    if "verified" in antigo.dados:
+        dados["verified"] = antigo.dados["verified"]
+    registrado = antigo.dados.get("generated")
+    gerado = dict(registrado) if isinstance(registrado, dict) else {}
+    recebido = novo.dados.get("generated")
+    if isinstance(recebido, dict):
+        gerado.update(recebido)
+    if (novo.corpo == antigo.corpo and isinstance(registrado, dict) and registrado.get("by") and registrado.get("at")):
+        gerado.update(by=registrado["by"], at=registrado["at"])
+    else:
+        gerado.update(by=mascarar_gravacao(_ator_mcp())[0], at=datetime.now(timezone.utc).isoformat())
+    dados["generated"] = gerado
+    return base.mesclar(dados, antigo, novo.corpo), recebeu_verified
 
 
 @mcp.tool(annotations=LEITURA)
@@ -534,17 +697,20 @@ DECISIONS_FOLDER = "00_Agent_Decisions"
 _RE_BAD_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')  # proibidos no Windows/OneDrive
 
 
-async def _write_note(title: str, content: str, folder: str, auto_link: bool = True) -> str:
+async def _write_note(title: str, content: str, folder: str, auto_link: bool = True, fonte: Optional[str] = None) -> str:
     """Grava nota .md dentro do vault; recusa pasta que escape dele e assunto de outra área (`fora_do_vault` do
     perfil); anexa links sugeridos. CPF e CNS válidos no título ou no texto são mascarados antes (dado nominal não
     entra no vault, só a explicação)."""
-    fora = perfil.motivo_fora_do_vault(title, content)
+    fora = perfil.motivo_fora_do_vault(title, f"{content}\n{fonte}" if fonte else content)
     if fora:  # trava por assunto: regra que só existe em texto os agentes não seguem sempre
-        return (f"Erro: nada gravado, {fora}. Este vault é só de {perfil.dominio}; grave isto em "
+        return (f"Erro: nada gravado, {fora}. Este vault é só de {perfil.dominio}. Grave isto no destino: "
                 f"{perfil.fora_do_vault['destino']}. Se a nota é mesmo desta área, reescreva sem os termos da outra.")
     if mascarar_gravacao(title)[1]:  # o nome do arquivo com a máscara juntaria pacientes diferentes num arquivo só
         return "Erro: nada gravado, o título tem CPF ou CNS. Use um título sem documento (o texto pode citar o caso)."
     content, n_texto = mascarar_gravacao(content)
+    if fonte:
+        fonte, n_fonte = mascarar_gravacao(fonte)
+        n_texto += n_fonte
     mascara_msg = (f" {n_texto} CPF/CNS mascarado(s) antes de gravar: o vault não guarda dado nominal."
                    if n_texto else "")
     vault_base = Path(settings.vault_path).resolve()
@@ -563,17 +729,27 @@ async def _write_note(title: str, content: str, folder: str, auto_link: bool = T
             links_msg = f" {n} conexão(ões) sugerida(s) pelo auto-linker."
         except Exception as e:  # Ollama/banco fora do ar não pode impedir a gravação
             logger.warning(f"Auto-linker falhou para {rel_path}: {e}")
+    existe = target.exists()
+    try:
+        anterior = target.read_bytes().decode("utf-8") if existe else ""
+        anterior_mascarado = mascarar_gravacao(anterior)[0]
+        content, recebeu_verified = _com_autoria(content, anterior_mascarado, fonte)
+    except UnicodeDecodeError:
+        return "Erro: nada gravado. A nota existente precisa estar em UTF-8."
+    except (ValueError, yaml.YAMLError):
+        return "Erro: nada gravado. Confira o frontmatter YAML da nota e do texto enviado."
+    aviso_revisao = (" Campo verified recebido descartado. A revisão humana só é registrada por brain_revisar (etapa 4)."
+                     if recebeu_verified else "")
     target_dir.mkdir(parents=True, exist_ok=True)
     versao_msg = ""
-    if target.exists():
-        anterior = target.read_text(encoding="utf-8", errors="replace")
+    if existe:
         if anterior == content:
-            return f"Memória '{clean_title}' já estava gravada com este conteúdo (nada mudou).{mascara_msg}"
-        guardada = _guardar_versao(vault_base, target, mascarar_gravacao(anterior)[0])  # histórico também no vault
+            return f"Memória '{clean_title}' já estava gravada com este conteúdo (nada mudou).{mascara_msg}{aviso_revisao}"
+        guardada = _guardar_versao(vault_base, target, anterior_mascarado)
         versao_msg = f" Versão anterior guardada em '{guardada}' (brain_historico('{clean_title}'))."
-    target.write_text(content, encoding="utf-8")
+    target.write_bytes(content.encode("utf-8"))
     return (f"Memória '{clean_title}' gravada com sucesso em '{folder}/{clean_title}.md'."
-            f"{links_msg}{versao_msg}{mascara_msg} Sincronização automática em andamento.")
+            f"{links_msg}{versao_msg}{mascara_msg}{aviso_revisao} Sincronização automática em andamento.")
 
 
 HISTORICO_DIR = ".cortex_historico"  # pasta com ponto: o indexador e o Obsidian ignoram (não vira nota nem resultado)
@@ -596,21 +772,23 @@ def _guardar_versao(vault_base: Path, target: Path, anterior: str) -> str:
     while destino.exists():  # duas gravações no mesmo segundo
         n += 1
         destino = pasta / f"{carimbo}_{n}.md"
-    destino.write_text(anterior, encoding="utf-8")
+    destino.write_bytes(anterior.encode("utf-8"))
     return destino.relative_to(vault_base).as_posix()
 
 
 _AUTO_LINK_HEADER = "## Conexões Sugeridas (Auto-Linker)"
-_RE_AUTO_LINK_SECTION = re.compile(r"\n*(?:---\n+)?" + re.escape(_AUTO_LINK_HEADER) + r"[\s\S]*$")
-_RE_FRONTMATTER = re.compile(r"\A---\n[\s\S]*?\n---\n")
+_RE_AUTO_LINK_SECTION = re.compile(r"(?:\r?\n){0,2}(?:^---\r?\n)?^" + re.escape(_AUTO_LINK_HEADER)
+                                   + r"[ \t]*\r?$[\s\S]*", re.M)
 _RE_WIKILINK_TARGET = re.compile(r"\[\[([^\]|#]+)")
 
 
 async def _with_auto_links(title: str, content: str, rel_path: str) -> tuple[str, int]:
     """Anexa até N [[links]] para as notas mais parecidas (título + começo do texto).
     Refaz a seção se ela já existir (nota regravada) e não repete links que o texto já tem."""
-    content = _RE_AUTO_LINK_SECTION.sub("", content).rstrip() + "\n"
-    body = _RE_FRONTMATTER.sub("", content)
+    bloco = _RE_FM_BLOCO.match(content)
+    inicio = bloco.end() if bloco else 0
+    body = _RE_AUTO_LINK_SECTION.sub("", content[inicio:])
+    content = content[:inicio] + body
     already = {t.strip().rsplit("/", 1)[-1].lower() for t in _RE_WIKILINK_TARGET.findall(body)}
     [vec] = await embed_client.get_document_embeddings([f"{title}\n{body[:600]}"])
     async with db.pool.connection() as conn:
@@ -628,7 +806,7 @@ async def _with_auto_links(title: str, content: str, rel_path: str) -> tuple[str
     if not picks:
         return content, 0
     lines = "\n".join(f"- [[{stem}]] (Similaridade: {sim:.0%})" for stem, sim in picks)
-    return f"{content}\n---\n{_AUTO_LINK_HEADER}\n{lines}\n", len(picks)
+    return f"{content}\n\n---\n{_AUTO_LINK_HEADER}\n{lines}\n", len(picks)
 
 @mcp.tool(annotations=LEITURA)
 async def brain_list(tag: Optional[str] = None, folder: Optional[str] = None, limit: int = 20) -> str:
