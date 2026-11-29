@@ -1,14 +1,15 @@
 import logging
 import os
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 from typing import List, Optional, Dict, Any, Tuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from .config import settings
 from .embeddings import OllamaEmbeddingClient
 from .decisao import reranquear
+from .parser import VENCIMENTO_ILEGIVEL
 
 logger = logging.getLogger("cortex.search")
 
@@ -34,12 +35,17 @@ def cap_per_note(rows, limit: int, per_note_max: int = MAX_CHUNKS_PER_NOTE) -> l
             out.append(r)
     return out[:limit]
 
-SQL_VIGENCIA = "SELECT id, vigente_desde, revogada_em, substituida_por FROM notes WHERE id = ANY(%s);"
+SQL_VIGENCIA = """
+SELECT id, vigente_desde, revogada_em, substituida_por,
+       gerado_por, gerado_em, revisao_humana_em, nivel_confianca, vencida_em
+FROM notes WHERE id = ANY(%s);
+"""
 
 SQL_SUBSTITUTAS = """
 SELECT DISTINCT ON (n.stem)
     c.id, n.id, n.file_path, n.title, c.heading_hierarchy, c.content, c.metadata,
-    n.vigente_desde, n.revogada_em, n.substituida_por, n.stem
+    n.vigente_desde, n.revogada_em, n.substituida_por, n.stem,
+    n.gerado_por, n.gerado_em, n.revisao_humana_em, n.nivel_confianca, n.vencida_em
 FROM notes n
 JOIN chunks c ON c.note_id = n.id
 WHERE n.stem = ANY(%s)
@@ -88,6 +94,31 @@ def mask_pii(text: str) -> str:
     text = _RE_CNS.sub(r'\1 **** **** \2', text)
     text = _RE_CPF_FMT.sub(r'\1.***.***-\2', text)
     return _RE_CPF_RAW.sub(r'\1.***.***-\2', text)
+
+
+def confianca_da_nota(gerado_por: Optional[str], gerado_em: Optional[datetime], revisao_humana_em: Optional[datetime],
+                      nivel_confianca: str, vencida_em: Optional[datetime], *, meta=None, agora=None) -> dict:
+    """Campos públicos e avisos da 011, iguais para trechos, substitutas e leitura da nota inteira."""
+    def data_utc(instante):
+        return instante.astimezone(timezone.utc).date().isoformat()
+
+    gerado_por = mask_pii(gerado_por)
+    avisos = []
+    if gerado_por and not gerado_por.startswith("human:"):
+        historico = revisao_humana_em is None and (meta or {}).get("okf_revisao_humana_anterior") is True
+        if gerado_em and (historico or (revisao_humana_em is not None and revisao_humana_em < gerado_em)):
+            data_anterior = meta.get("okf_revisao_humana_anterior_em") if historico else data_utc(revisao_humana_em)
+            revisao = f"revisão em {data_anterior}" if data_anterior else "data da revisão indisponível"
+            avisos.append(f"⚠ REVISADA ANTES DA ÚLTIMA MUDANÇA ({revisao}, mudança em {data_utc(gerado_em)})")
+        elif revisao_humana_em is None:
+            quando = f" em {data_utc(gerado_em)}" if gerado_em else ""
+            avisos.append(f"⚠ SEM REVISÃO HUMANA (escrita por {gerado_por}{quando})")
+    if vencida_em == VENCIMENTO_ILEGIVEL:
+        avisos.append("⚠ VENCIDA (validade ilegível no frontmatter): conferir")
+    elif vencida_em is not None and vencida_em <= (agora or datetime.now(timezone.utc)):
+        avisos.append(f"⚠ VENCIDA desde {data_utc(vencida_em)}: conferir")
+    return dict(gerado_por=gerado_por, gerado_em=gerado_em, revisao_humana_em=revisao_humana_em,
+                nivel_confianca=nivel_confianca, vencida_em=vencida_em, avisos_confianca=avisos)
 
 def _cpf_valido(digitos: str) -> bool:
     """Dígitos verificadores do CPF (módulo 11). 000.000.000-00 e repetidos não contam."""
@@ -154,6 +185,12 @@ class SearchResult:
     revogada_em: Optional[date] = None
     vigente_desde: Optional[date] = None
     substituida_por: Optional[str] = None  # stem da nota que vale no lugar ([[link]])
+    gerado_por: Optional[str] = None
+    gerado_em: Optional[datetime] = None
+    revisao_humana_em: Optional[datetime] = None
+    nivel_confianca: str = "unverified"
+    vencida_em: Optional[datetime] = None
+    avisos_confianca: List[str] = field(default_factory=list)
 
 def max_similarity(results: List[SearchResult]) -> Optional[float]:
     if hasattr(results, "confianca_sim"):
@@ -245,7 +282,7 @@ class HybridSearchEngine:
                 rows = await cur.fetchall()
         dia = hoje()
         out: Dict[str, SearchResult] = {}
-        for cid, nid, path, title, heading, content, meta, ini, fim, nova, stem in rows:
+        for cid, nid, path, title, heading, content, meta, ini, fim, nova, stem, *confianca in rows:
             out[stem] = SearchResult(
                 chunk_id=cid,
                 note_id=nid,
@@ -265,6 +302,7 @@ class HybridSearchEngine:
                 revogada_em=fim,
                 vigente_desde=ini,
                 substituida_por=mask_pii(nova),
+                **confianca_da_nota(*confianca, meta=meta),
             )
         return out
 
@@ -353,7 +391,12 @@ class HybridSearchEngine:
 
                 # Vigência (frontmatter): nota revogada cai no placar e deixa a vaga para outra antes do corte por nota
                 await cur.execute(SQL_VIGENCIA, (list({r[1] for r in rows}),))
-                vigencias = {nid: (ini, fim, nova) for nid, ini, fim, nova in await cur.fetchall()}
+                vigencias = {}
+                confiancas = {}
+                agora = datetime.now(timezone.utc)
+                for nid, ini, fim, nova, *confianca in await cur.fetchall():
+                    vigencias[nid] = (ini, fim, nova)
+                    confiancas[nid] = confianca
                 dia = hoje()
                 rows = cap_per_note(aplicar_vigencia(rows, vigencias, settings.revogada_peso, dia), limit)
 
@@ -392,6 +435,7 @@ class HybridSearchEngine:
 
                 for r in rows:
                     ini, fim, nova = vigencias.get(r[1], (None, None, None))
+                    selo = confianca_da_nota(*confiancas[r[1]], meta=r[6], agora=agora) if r[1] in confiancas else {}
                     results.append(SearchResult(
                         chunk_id=r[0],
                         note_id=r[1],
@@ -409,6 +453,7 @@ class HybridSearchEngine:
                         note_rank=r[10],
                         vigencia=estado_vigencia(ini, fim, nova, dia),
                         revogada_em=fim, vigente_desde=ini, substituida_por=mask_pii(nova),
+                        **selo,
                     ))
 
                 return results

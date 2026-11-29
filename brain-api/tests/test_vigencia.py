@@ -3,7 +3,7 @@
 import asyncio
 import os
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import psycopg
@@ -166,7 +166,7 @@ def test_colunas_de_vigencia_no_postgres():
                 linha = cur.fetchone()
         finally:
             conn.rollback()
-    assert linha == (nid, None, date(2025, 1, 2), "nova")
+    assert linha == (nid, None, date(2025, 1, 2), "nova", None, None, None, "unverified", None)
 
 
 def _resultado_busca(i: int, *, stem: str = None, title: str = None, vigencia: str = None,
@@ -234,7 +234,8 @@ def test_substituta_ausente_entra_logo_depois_da_revogada(monkeypatch):
     pool = _PoolFalso([
         (99, 99, "02_Normas/Portaria_Nova.md", "Título Diferente do Stem",
          "Cap 1 · CPF 529.982.247-25", "Texto com 529.982.247-25", {},
-         None, None, None, "Portaria_Nova"),
+         None, None, None, "Portaria_Nova", "editor/1", datetime(2026, 10, 17, tzinfo=timezone.utc),
+         None, "machine-confirmed", None),
     ])
     saida = asyncio.run(HybridSearchEngine(pool, None).search("q", limit=5))
     assert len(saida) == 5
@@ -243,6 +244,8 @@ def test_substituta_ausente_entra_logo_depois_da_revogada(monkeypatch):
     ]
     assert "529.***.***-25" in saida[4].content and "529.982.247-25" not in saida[4].content
     assert "529.***.***-25" in saida[4].heading_hierarchy
+    assert saida[4].nivel_confianca == "machine-confirmed"
+    assert saida[4].avisos_confianca == ["⚠ SEM REVISÃO HUMANA (escrita por editor/1 em 2026-10-17)"]
     assert len(pool.consultas) == 1
     sql, params = pool.consultas[0]
     assert "n.stem = ANY(%s)" in sql and "notes.title" not in sql
@@ -264,7 +267,8 @@ def test_substituta_ausente_no_meio_sem_reranque_mantem_limite(monkeypatch):
 
     monkeypatch.setattr(HybridSearchEngine, "_search_atual", atual)
     pool = _PoolFalso([
-        (50, 50, "normas/Nova.md", "Nova", "", "vale esta", {}, None, None, None, "Nova"),
+        (50, 50, "normas/Nova.md", "Nova", "", "vale esta", {}, None, None, None, "Nova",
+         None, None, None, "unverified", None),
     ])
     saida = asyncio.run(HybridSearchEngine(pool, None).search("q", limit=5))
     assert len(saida) == 5
@@ -300,7 +304,7 @@ def test_comparacao_de_presenca_usa_stem_e_nao_title(monkeypatch):
     _configurar_reranque(monkeypatch, candidatos, [4, 0, 1, 2, 3])
     pool = _PoolFalso([
         (88, 88, "normas/Portaria_Nova.md", "Portaria 2026", "", "conteúdo novo", {},
-         None, None, None, "Portaria_Nova"),
+         None, None, None, "Portaria_Nova", None, None, None, "unverified", None),
     ])
     saida = asyncio.run(HybridSearchEngine(pool, None).search("q", limit=5))
     assert [note_stem(r.file_path) for r in saida] == [
