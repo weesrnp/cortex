@@ -52,6 +52,7 @@ COMO USAR (fluxo recomendado)
    brain_search(query, include_folders=["00_Agent_Decisions"]).
 7. Aprendeu algo durável e não óbvio? Grave com brain_store (fato/nota; passe fonte="documento/nota/URL") ou
    brain_record_decision (escolha técnica). Sobrescrever guarda a versão anterior (brain_historico).
+   Use brain_revisar só a pedido explícito do usuário, com o identificador que ele informar. Agente nunca se revisa.
    Nunca edite o banco; só o vault.
 8. Depois de usar uma busca, diga se ela resolveu: brain_feedback(nº da busca, util=True, nota="título") ou
    util=False. Isso mede a busca com perguntas reais (não muda o ranking).
@@ -234,12 +235,8 @@ async def brain_recall(title: str) -> str:
     async with db.pool.connection() as conn:
         async with conn.cursor() as cur:
             rows = await _find_notes(cur, title)
-            if not rows:
-                return (f"Nota '{title}' não encontrada. Use brain_search com o assunto "
-                        f"ou brain_list(folder=...) para ver os títulos existentes.")
-            if len(rows) > 1:
-                cands = "\n".join(f"- {t} (`{p}`)" for _, p, t in rows)
-                return f"'{title}' casa com {len(rows)} notas; chame brain_recall com um destes títulos:\n{cands}"
+            if aviso := _aviso_localizacao(title, rows):
+                return aviso
 
             note_id, file_path, clean_title = rows[0]
             await cur.execute("SELECT content FROM chunks WHERE note_id = %s ORDER BY chunk_index ASC;", (note_id,))
@@ -402,6 +399,16 @@ async def _find_notes(cur, key: str) -> list:
                           "ORDER BY length(title) LIMIT 10;", (like, like))
         rows = await cur.fetchall()
     return rows
+
+
+def _aviso_localizacao(titulo: str, notas: list) -> str:
+    if not notas:
+        return (f"Nota '{titulo}' não encontrada. Use brain_search com o assunto "
+                "ou brain_list(folder=...) para ver os títulos existentes.")
+    if len(notas) > 1:
+        candidatas = "\n".join(f"- {t} (`{p}`)" for _, p, t in notas)
+        return f"'{titulo}' casa com {len(notas)} notas; chame brain_recall com um destes títulos:\n{candidatas}"
+    return ""
 
 
 @mcp.tool(annotations=ESCRITA)
@@ -580,6 +587,9 @@ class _Cabecalho:
                 trecho = em_fluxo(valor)
                 if antes == fim and self.texto[:antes].endswith(":"):
                     trecho = " " + trecho
+                elif not self.fluxo and self.texto[campo.chave:antes].endswith("\n" + " " * self.recuo):
+                    # Uma lista com "-" na coluna da chave aceita esse recuo; sua substituta em fluxo exige mais.
+                    trecho = "  " + trecho
                 if self.texto[antes:fim].endswith("\n"):
                     trecho += self.quebra
                 edicoes.append((antes, fim, trecho))
@@ -671,6 +681,52 @@ async def brain_historico(title: str, versao: Optional[str] = None) -> str:
     diff = list(difflib.unified_diff(antes, agora, f"versão {escolhida.stem}", "atual", lineterm="", n=1))
     corpo = "\n".join(diff[:120]) + ("\n… (diff cortado em 120 linhas)" if len(diff) > 120 else "")
     return mask_pii(f"# '{rel}': versão {escolhida.stem} → atual\n```diff\n{corpo or '(sem diferença)'}\n```")
+
+
+@mcp.tool(annotations=ESCRITA)
+async def brain_revisar(titulo: str, revisor: str) -> str:
+    """Registra uma revisão humana de uma nota Markdown, só a pedido explícito do usuário. Agente nunca se revisa.
+    titulo: título, parte do título ou caminho da nota, como em brain_recall.
+    revisor: identificador de quem conferiu a nota, informado pelo usuário, sem o prefixo human:.
+    Acrescenta a revisão a verified e guarda a versão anterior em brain_historico.
+    """
+    revisor = revisor.strip()
+    if not revisor or revisor.startswith("human:"):
+        return "Erro: informe o identificador do revisor, sem o prefixo human:."
+    if mascarar_gravacao(revisor)[1]:
+        return "Erro: informe um identificador de revisor sem CPF ou CNS."
+    if not titulo.strip():
+        return "Erro: informe o título ou caminho da nota a revisar."
+
+    async with db.pool.connection() as conn:
+        async with conn.cursor() as cur:
+            notas = await _find_notes(cur, titulo)
+    if aviso := _aviso_localizacao(titulo, notas):
+        return aviso
+    _, caminho, _ = notas[0]
+    vault = Path(settings.vault_path).resolve()
+    alvo = (vault / caminho).resolve()
+    if not alvo.is_relative_to(vault):
+        return "Erro: caminho fora do vault."
+    if alvo.suffix.lower() != ".md":
+        return "Erro: a revisão exige uma nota Markdown (.md)."
+    if not alvo.is_file():
+        return f"Erro: a nota '{caminho}' não está no vault."
+
+    try:
+        anterior = alvo.read_bytes().decode("utf-8")
+        cabecalho = _Cabecalho(anterior)
+        eventos = cabecalho.dados.get("verified")
+        if not isinstance(eventos, list):
+            eventos = [] if eventos in (None, "") else [eventos]
+        revisao = {"by": f"human:{revisor}", "at": datetime.now(timezone.utc).isoformat()}
+        dados = cabecalho.dados | {"verified": eventos + [revisao]}
+        atual = cabecalho.mesclar(dados, cabecalho, cabecalho.corpo)
+    except (ValueError, yaml.YAMLError):
+        return "Erro: nada gravado. Confira o frontmatter YAML e a codificação UTF-8 da nota."
+    guardada = _guardar_versao(vault, alvo, mascarar_gravacao(anterior)[0])
+    alvo.write_bytes(atual.encode("utf-8"))
+    return f"Revisão humana registrada em '{caminho}'. Versão anterior guardada em '{guardada}'."
 
 
 @mcp.tool(annotations=ESCRITA)

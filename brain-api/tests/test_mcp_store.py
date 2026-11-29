@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import frontmatter
 import pytest
@@ -9,6 +10,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import Implementation
 
 from src import mcp_server
+from src.parser import VaultParser
 
 _REAL_AUTO_LINKS = mcp_server._with_auto_links  # antes do fixture autouse trocar o atributo
 
@@ -300,6 +302,98 @@ class _DBSoCursor:
                 def cursor(self):
                     return self
             return Conn()
+
+
+@pytest.fixture
+def nota_para_revisar(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    monkeypatch.setattr(mcp_server, "db", _DBSoCursor)
+    caminho = "00_Inbox/Nota.md"
+    monkeypatch.setattr(mcp_server, "_find_notes", lambda cur, titulo: _lista([(1, caminho, "Nota")]))
+    alvo = tmp_path / caminho
+    alvo.parent.mkdir()
+    return alvo
+
+
+@pytest.mark.parametrize("verified, anteriores", [
+    ("", []),
+    ("verified: legado\r\n", ["legado"]),
+    ("verified: {by: 'process:cadastro', at: '2026-01-01'}\r\n", [{"by": "process:cadastro", "at": "2026-01-01"}]),
+    ("verified:\r\n- by: 'human:bia'\r\n  at: '2026-01-02'\r\n", [{"by": "human:bia", "at": "2026-01-02"}]),
+])
+def test_revisar_acrescenta_evento_e_preserva_nota_e_historico(nota_para_revisar, tmp_path, verified, anteriores):
+    cabecalho = "---\r\ngenerated: {by: editor/1, at: '2025-01-01T00:00:00Z'}  # autoria\r\n"
+    extensao = "x-equipe: [sul, norte]  # ordem original\r\n"
+    corpo = "\r\nTexto com acentuação.  \r\n\r\n"
+    antes = (cabecalho + verified + extensao + "---\r\n" + corpo).encode()
+    nota_para_revisar.write_bytes(antes)
+
+    inicio = datetime.now(timezone.utc)
+    msg = asyncio.run(mcp_server.brain_revisar("Nota", "  ana  "))
+    fim = datetime.now(timezone.utc)
+    assert "Revisão humana registrada" in msg
+    depois = nota_para_revisar.read_bytes()
+    assert depois.startswith(cabecalho.encode())
+    assert extensao.encode() in depois
+    assert depois.split(b"---\r\n", 2)[2] == corpo.encode()
+    eventos = frontmatter.loads(depois.decode())["verified"]
+    assert eventos[:-1] == anteriores
+    assert eventos[-1]["by"] == "human:ana"
+    instante = datetime.fromisoformat(eventos[-1]["at"])
+    assert instante.utcoffset() == timedelta(0) and inicio <= instante <= fim
+    [versao] = (tmp_path / ".cortex_historico/00_Inbox/Nota.md").glob("*.md")
+    assert versao.read_bytes() == antes
+    nota = VaultParser.parse_file(nota_para_revisar, tmp_path)
+    assert nota.nivel_confianca == "human-reviewed" and nota.revisao_humana_em == instante
+
+
+@pytest.mark.parametrize("revisor", ["", " \t ", "human:ana", " human:ana "])
+def test_revisar_recusa_identificador_invalido(nota_para_revisar, tmp_path, revisor):
+    nota_para_revisar.write_bytes(b"Texto original.")
+    assert asyncio.run(mcp_server.brain_revisar("Nota", revisor)).startswith("Erro:")
+    assert nota_para_revisar.read_bytes() == b"Texto original."
+    assert not (tmp_path / ".cortex_historico").exists()
+
+
+def test_revisar_nota_sem_frontmatter_preserva_corpo_e_nao_atribui_autoria(nota_para_revisar):
+    corpo = b"\nTexto da equipe.  \n"
+    nota_para_revisar.write_bytes(corpo)
+    for pessoa in ("ana", "bia"):
+        assert "Revisão humana registrada" in asyncio.run(mcp_server.brain_revisar("Nota", pessoa))
+    inicio, cabecalho, depois = nota_para_revisar.read_bytes().split(b"---\n", 2)
+    assert inicio == b"" and depois == corpo
+    dados = yaml.safe_load(cabecalho)
+    assert dados.keys() == {"verified"}
+    assert [evento["by"] for evento in dados["verified"]] == ["human:ana", "human:bia"]
+
+
+@pytest.mark.parametrize("candidatas", [[], [(1, "A/Nota.md", "Nota A"), (2, "B/Nota.md", "Nota B")]])
+def test_revisar_localizacao_igual_ao_recall(tmp_path, monkeypatch, candidatas):
+    async def procurar(cur, titulo):
+        assert titulo == "Nota"
+        return candidatas
+
+    monkeypatch.setattr(mcp_server, "db", _DBSoCursor)
+    monkeypatch.setattr(mcp_server, "_find_notes", procurar)
+    monkeypatch.setattr(mcp_server.settings, "vault_path", str(tmp_path))
+    assert asyncio.run(mcp_server.brain_revisar("Nota", "ana")) == asyncio.run(mcp_server.brain_recall("Nota"))
+    assert not list(tmp_path.iterdir())
+
+
+def test_brain_store_posterior_torna_revisao_historica(nota_para_revisar, tmp_path, monkeypatch):
+    relogio = Mock(wraps=datetime)
+    relogio.now.side_effect = [datetime(2026, 1, dia, tzinfo=timezone.utc) for dia in (1, 2, 3)]
+    monkeypatch.setattr(mcp_server, "datetime", relogio)
+    asyncio.run(mcp_server.brain_store("Nota", "Texto inicial."))
+    asyncio.run(mcp_server.brain_revisar("00_Inbox/Nota.md", "ana"))
+    revisada = VaultParser.parse_file(nota_para_revisar, tmp_path)
+    assert revisada.nivel_confianca == "human-reviewed"
+    assert "sucesso" in asyncio.run(mcp_server.brain_store("Nota", "Texto da segunda versão."))
+    atual = VaultParser.parse_file(nota_para_revisar, tmp_path)
+    [evento] = frontmatter.load(nota_para_revisar)["verified"]
+    assert datetime.fromisoformat(evento["at"]) == revisada.revisao_humana_em < atual.gerado_em
+    assert atual.nivel_confianca == "unverified" and atual.revisao_humana_em is None
+    assert atual.chunks[0].metadata["okf_revisao_humana_anterior"] is True
 
 
 def test_fonte_vai_para_o_frontmatter_sem_repetir(tmp_path: Path, monkeypatch):
