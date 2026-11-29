@@ -47,7 +47,7 @@ def test_anotacoes_das_ferramentas():
     """Cliente MCP usa as dicas para aprovar/paralelizar: leitura nunca pode vir marcada como escrita, e vice-versa."""
     ferramentas = {t.name: t.annotations for t in asyncio.run(mcp_server.mcp.list_tools())}
     leitura = ("brain_search", "brain_recall", "brain_graph", "brain_list", "brain_historico", "brain_consolidar")
-    escrita = ("brain_store", "brain_record_decision")
+    escrita = ("brain_store", "brain_record_decision", "brain_revisar")
     registro = ("brain_feedback",)
     assert set(ferramentas) == {*leitura, *escrita, *registro}
     for nome in leitura:
