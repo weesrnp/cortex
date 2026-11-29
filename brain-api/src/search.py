@@ -36,6 +36,17 @@ def cap_per_note(rows, limit: int, per_note_max: int = MAX_CHUNKS_PER_NOTE) -> l
 
 SQL_VIGENCIA = "SELECT id, vigente_desde, revogada_em, substituida_por FROM notes WHERE id = ANY(%s);"
 
+SQL_SUBSTITUTAS = """
+SELECT DISTINCT ON (n.stem)
+    c.id, n.id, n.file_path, n.title, c.heading_hierarchy, c.content, c.metadata,
+    n.vigente_desde, n.revogada_em, n.substituida_por, n.stem
+FROM notes n
+JOIN chunks c ON c.note_id = n.id
+WHERE n.stem = ANY(%s)
+  AND n.file_path NOT LIKE 'Excalidraw/%%'
+ORDER BY n.stem, length(n.file_path), c.chunk_index ASC;
+"""
+
 
 def hoje() -> date:
     """Data de hoje no fuso de FUSO (o container roda em UTC: às 21h de Brasília já seria amanhã)."""
@@ -185,10 +196,91 @@ class ResultadosBusca(list):
         self.decisao = decisao
 
 
+def _inserir_substitutas(topo: List["SearchResult"], limit: int,
+                         substitutas: Dict[str, "SearchResult"]) -> List["SearchResult"]:
+    """Insere a nota substituta logo depois de cada revogada sem duplicar nem passar de `limit` resultados."""
+    if limit <= 0:
+        return []
+    saida = list(topo[:limit])
+    presentes = {note_stem(r.file_path) for r in saida}
+    inseridas: set[int] = set()
+    i = 0
+    while i < len(saida):
+        r = saida[i]
+        alvo = r.substituida_por
+        if r.vigencia == "revogada" and alvo and alvo not in presentes and alvo in substitutas:
+            sub = substitutas[alvo]
+            if i + 1 >= limit:
+                # Revogada no último lugar (comum após reranque): abre 1 vaga tirando a última vigente original.
+                vaga = next((j for j in range(i - 1, -1, -1)
+                             if saida[j].vigencia != "revogada" and id(saida[j]) not in inseridas), None)
+                if vaga is None:
+                    i += 1
+                    continue
+                saida.pop(vaga)
+                i -= 1
+            saida.insert(i + 1, sub)
+            inseridas.add(id(sub))
+            if len(saida) > limit:
+                saida.pop()
+            presentes = {note_stem(x.file_path) for x in saida}
+            i += 2
+            continue
+        i += 1
+    return saida[:limit]
+
+
 class HybridSearchEngine:
     def __init__(self, db_pool, embed_client: OllamaEmbeddingClient):
         self.db_pool = db_pool
         self.embed_client = embed_client
+
+    async def _buscar_substitutas(self, stems: List[str]) -> Dict[str, SearchResult]:
+        """Busca pelo stem (âncora de [[link]], nunca title) o 1º trecho das notas substitutas no banco."""
+        if not stems or self.db_pool is None:
+            return {}
+        async with self.db_pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(SQL_SUBSTITUTAS, (stems,))
+                rows = await cur.fetchall()
+        dia = hoje()
+        out: Dict[str, SearchResult] = {}
+        for cid, nid, path, title, heading, content, meta, ini, fim, nova, stem in rows:
+            out[stem] = SearchResult(
+                chunk_id=cid,
+                note_id=nid,
+                file_path=path,
+                title=title,
+                heading_hierarchy=mask_pii(heading or ""),
+                content=mask_pii(content),
+                metadata=meta or {},
+                vector_rank=None,
+                text_rank=None,
+                rrf_score=0.0,
+                outlinks=[],
+                backlinks=[],
+                similarity=None,
+                note_rank=None,
+                vigencia=estado_vigencia(ini, fim, nova, dia),
+                revogada_em=fim,
+                vigente_desde=ini,
+                substituida_por=mask_pii(nova),
+            )
+        return out
+
+    async def _com_substitutas(self, resultados: List[SearchResult], limit: int) -> List[SearchResult]:
+        topo = resultados[:limit]
+        presentes = {note_stem(r.file_path) for r in topo}
+        faltam = list(dict.fromkeys(
+            r.substituida_por for r in topo
+            if r.vigencia == "revogada" and r.substituida_por and r.substituida_por not in presentes
+        ))
+        if not faltam or self.db_pool is None:
+            return resultados if len(resultados) <= limit else topo
+        substitutas = await self._buscar_substitutas(faltam)
+        if not substitutas:
+            return resultados if len(resultados) <= limit else topo
+        return _inserir_substitutas(topo, limit, substitutas)
 
     async def search(
         self,
@@ -207,10 +299,10 @@ class HybridSearchEngine:
         candidatos = await self._search_atual(query, n, folder_prefix, expand_graph, include_folders,
                                               exclude_folders, query_vector, fts_mode, note_weight)
         if not settings.decisao_ativa:
-            return candidatos
+            return await self._com_substitutas(candidatos, limit)
         confianca = max_similarity(candidatos)
         if not chave:
-            return ResultadosBusca(candidatos, confianca, "reserva:sem_chave")
+            return ResultadosBusca(await self._com_substitutas(candidatos, limit), confianca, "reserva:sem_chave")
         # A API de escolha aceita até 255 opções; limites maiores ainda preservam todos os resultados restantes.
         escolhidos, estado = await reranquear(query, candidatos[:settings.decisao_n], url=settings.decisao_url,
                                               modelo=settings.decisao_modelo, chave=chave,
@@ -222,7 +314,7 @@ class HybridSearchEngine:
             # dela diz qual nota vale. As outras revogadas vão para o fim.
             def revogada(r): return r.vigencia == "revogada"
             ordenados = sorted(ordenados[:limit], key=revogada) + sorted(ordenados[limit:], key=revogada)
-        return ResultadosBusca(ordenados[:limit], confianca, estado)
+        return ResultadosBusca(await self._com_substitutas(ordenados[:limit], limit), confianca, estado)
 
     async def _search_atual(
         self,

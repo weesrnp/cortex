@@ -1,17 +1,21 @@
 """Vigência pelo frontmatter: parser (_vigencia), perfil (chaves trocadas), estado da nota, rebaixamento no RRF
-(aplicar_vigencia), aviso do MCP e as colunas no Postgres (integração com ROLLBACK, só no container)."""
+(aplicar_vigencia), aviso do MCP, busca da nota substituta e as colunas no Postgres (integração com ROLLBACK, só no container)."""
+import asyncio
 import os
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
 import psycopg
 import pytest
 
-from src.config import perfil
+import src.search as busca
+from src.config import perfil, settings
 from src.mcp_server import _aviso_vigencia
 from src.parser import VaultParser
 from src.perfil import VIGENCIA_PADRAO, carregar_perfil
-from src.search import SQL_VIGENCIA, aplicar_vigencia, cap_per_note, estado_vigencia
+from src.search import (SQL_SUBSTITUTAS, SQL_VIGENCIA, HybridSearchEngine, SearchResult,
+                        aplicar_vigencia, cap_per_note, estado_vigencia, note_stem)
 
 HOJE = date(2026, 10, 18)
 
@@ -159,3 +163,203 @@ def test_colunas_de_vigencia_no_postgres():
         finally:
             conn.rollback()
     assert linha == (nid, None, date(2025, 1, 2), "nova")
+
+
+def _resultado_busca(i: int, *, stem: str = None, title: str = None, vigencia: str = None,
+                     substituida_por: str = None) -> SearchResult:
+    nome = stem or f"nota_{i}"
+    return SearchResult(
+        chunk_id=i, note_id=i, file_path=f"pasta/{nome}.md", title=title or f"Título {i}",
+        heading_hierarchy="Seção", content="conteúdo", metadata={},
+        vector_rank=i, text_rank=None, rrf_score=0.1, outlinks=[], backlinks=[],
+        similarity=0.8, vigencia=vigencia, substituida_por=substituida_por,
+    )
+
+
+class _PoolFalso:
+    def __init__(self, rows):
+        self.rows = rows
+        self.consultas = []
+
+    @asynccontextmanager
+    async def connection(self):
+        pool = self
+
+        class _Cur:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def execute(self, sql, params=None):
+                pool.consultas.append((sql, params))
+
+            async def fetchall(self):
+                return pool.rows
+
+        class _Conn:
+            def cursor(self):
+                return _Cur()
+
+        yield _Conn()
+
+
+def _configurar_reranque(monkeypatch, candidatos, ordem):
+    monkeypatch.setattr(settings, "decisao_ativa", True)
+    monkeypatch.setattr(settings, "decisao_n", max(len(candidatos), 5))
+    monkeypatch.setattr(settings, "decisao_chave_env", "CHAVE_TESTE_VIGENCIA")
+    monkeypatch.setenv("CHAVE_TESTE_VIGENCIA", "segredo")
+
+    async def atual(self, query, limit, *args):
+        return candidatos
+
+    async def escolher(query, trechos, **kwargs):
+        return [trechos[i] for i in ordem], "ok"
+
+    monkeypatch.setattr(HybridSearchEngine, "_search_atual", atual)
+    monkeypatch.setattr(busca, "reranquear", escolher)
+
+
+def test_substituta_ausente_entra_logo_depois_da_revogada(monkeypatch):
+    # Revogada no 5º lugar após reranque (caso real): substituta entra logo depois dela sem passar de 5
+    candidatos = [_resultado_busca(i) for i in range(1, 5)] + [
+        _resultado_busca(5, stem="Portaria_Velha", vigencia="revogada", substituida_por="Portaria_Nova")
+    ]
+    _configurar_reranque(monkeypatch, candidatos, [4, 0, 1, 2, 3])
+    pool = _PoolFalso([
+        (99, 99, "02_Normas/Portaria_Nova.md", "Título Diferente do Stem",
+         "Cap 1 · CPF 529.982.247-25", "Texto com 529.982.247-25", {},
+         None, None, None, "Portaria_Nova"),
+    ])
+    saida = asyncio.run(HybridSearchEngine(pool, None).search("q", limit=5))
+    assert len(saida) == 5
+    assert [note_stem(r.file_path) for r in saida] == [
+        "nota_1", "nota_2", "nota_3", "Portaria_Velha", "Portaria_Nova"
+    ]
+    assert "529.***.***-25" in saida[4].content and "529.982.247-25" not in saida[4].content
+    assert "529.***.***-25" in saida[4].heading_hierarchy
+    assert len(pool.consultas) == 1
+    sql, params = pool.consultas[0]
+    assert "n.stem = ANY(%s)" in sql and "notes.title" not in sql
+    assert params == (["Portaria_Nova"],)
+
+
+def test_substituta_ausente_no_meio_sem_reranque_mantem_limite(monkeypatch):
+    monkeypatch.setattr(settings, "decisao_ativa", False)
+    candidatos = [
+        _resultado_busca(1),
+        _resultado_busca(2, stem="Antiga", vigencia="revogada", substituida_por="Nova"),
+        _resultado_busca(3),
+        _resultado_busca(4),
+        _resultado_busca(5),
+    ]
+
+    async def atual(self, query, limit, *args):
+        return candidatos
+
+    monkeypatch.setattr(HybridSearchEngine, "_search_atual", atual)
+    pool = _PoolFalso([
+        (50, 50, "normas/Nova.md", "Nova", "", "vale esta", {}, None, None, None, "Nova"),
+    ])
+    saida = asyncio.run(HybridSearchEngine(pool, None).search("q", limit=5))
+    assert len(saida) == 5
+    assert [note_stem(r.file_path) for r in saida] == ["nota_1", "Antiga", "Nova", "nota_3", "nota_4"]
+
+
+def test_substituta_ja_presente_nao_duplica(monkeypatch):
+    candidatos = [
+        _resultado_busca(1),
+        _resultado_busca(2, stem="Portaria_Nova", title="Outro Título"),
+        _resultado_busca(3),
+        _resultado_busca(4),
+        _resultado_busca(5, stem="Portaria_Velha", vigencia="revogada", substituida_por="Portaria_Nova"),
+    ]
+    _configurar_reranque(monkeypatch, candidatos, [4, 0, 1, 2, 3])
+    pool = _PoolFalso([])
+    saida = asyncio.run(HybridSearchEngine(pool, None).search("q", limit=5))
+    assert [note_stem(r.file_path) for r in saida] == [
+        "nota_1", "Portaria_Nova", "nota_3", "nota_4", "Portaria_Velha"
+    ]
+    assert pool.consultas == []  # já estava na lista pelo stem: nem consulta o banco
+
+
+def test_comparacao_de_presenca_usa_stem_e_nao_title(monkeypatch):
+    # Nota 2 tem title == "Portaria_Nova", mas stem diferente ("Outro_Arquivo"): não conta como substituta presente
+    candidatos = [
+        _resultado_busca(1),
+        _resultado_busca(2, stem="Outro_Arquivo", title="Portaria_Nova"),
+        _resultado_busca(3),
+        _resultado_busca(4),
+        _resultado_busca(5, stem="Portaria_Velha", vigencia="revogada", substituida_por="Portaria_Nova"),
+    ]
+    _configurar_reranque(monkeypatch, candidatos, [4, 0, 1, 2, 3])
+    pool = _PoolFalso([
+        (88, 88, "normas/Portaria_Nova.md", "Portaria 2026", "", "conteúdo novo", {},
+         None, None, None, "Portaria_Nova"),
+    ])
+    saida = asyncio.run(HybridSearchEngine(pool, None).search("q", limit=5))
+    assert [note_stem(r.file_path) for r in saida] == [
+        "nota_1", "Outro_Arquivo", "nota_3", "Portaria_Velha", "Portaria_Nova"
+    ]
+    assert len(pool.consultas) == 1
+
+
+def test_substituida_por_quebrado_nao_altera_resultados(monkeypatch):
+    candidatos = [
+        _resultado_busca(1),
+        _resultado_busca(2),
+        _resultado_busca(3, stem="Portaria_Velha", vigencia="revogada", substituida_por="Link_Quebrado"),
+    ]
+    _configurar_reranque(monkeypatch, candidatos, [2, 0, 1])
+    pool = _PoolFalso([])
+    saida = asyncio.run(HybridSearchEngine(pool, None).search("q", limit=5))
+    assert [note_stem(r.file_path) for r in saida] == ["nota_1", "nota_2", "Portaria_Velha"]
+    assert pool.consultas[0][1] == (["Link_Quebrado"],)
+
+
+@pytest.mark.skipif(not DB, reason="DATABASE_URL ausente (rode no container)")
+def test_busca_substituta_no_postgres_por_stem():
+    async def rodar():
+        v = str([0.0] * settings.embedding_dim)
+        async with await psycopg.AsyncConnection.connect(DB) as conn:
+            try:
+                async with conn.cursor() as cur:
+                    # Nota armadilha com title igual ao stem buscado, mas stem diferente: não pode casar
+                    await cur.execute(
+                        "INSERT INTO notes (file_path, title, file_hash) VALUES (%s, %s, %s) RETURNING id",
+                        ("__pytest__/armadilha.md", "zqx_substituta_stem", "0" * 32),
+                    )
+                    armadilha_id = (await cur.fetchone())[0]
+                    await cur.execute(
+                        "INSERT INTO chunks (note_id, chunk_index, content, embedding) VALUES (%s, 0, 'errada', %s)",
+                        (armadilha_id, v),
+                    )
+                    await cur.execute(
+                        "INSERT INTO notes (file_path, title, file_hash) VALUES (%s, %s, %s) RETURNING id",
+                        ("__pytest__/zqx_substituta_stem.md", "Título Diferente", "0" * 32),
+                    )
+                    sub_id = (await cur.fetchone())[0]
+                    await cur.execute(
+                        "INSERT INTO chunks (note_id, chunk_index, heading_hierarchy, content, embedding) "
+                        "VALUES (%s, 0, 'Início', 'primeiro trecho 529.982.247-25', %s), "
+                        "(%s, 1, 'Fim', 'segundo trecho', %s)",
+                        (sub_id, v, sub_id, v),
+                    )
+
+                @asynccontextmanager
+                async def connection():
+                    yield conn
+
+                pool = type("Pool", (), {"connection": staticmethod(connection)})()
+                return await HybridSearchEngine(pool, None)._buscar_substitutas(["zqx_substituta_stem"])
+            finally:
+                await conn.rollback()
+
+    achadas = asyncio.run(rodar())
+    assert set(achadas) == {"zqx_substituta_stem"}
+    sub = achadas["zqx_substituta_stem"]
+    assert sub.file_path == "__pytest__/zqx_substituta_stem.md"
+    assert sub.title == "Título Diferente"
+    assert "primeiro trecho 529.***.***-25" == sub.content
+    assert "n.stem = ANY" in SQL_SUBSTITUTAS
