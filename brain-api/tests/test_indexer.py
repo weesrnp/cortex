@@ -9,7 +9,7 @@ import pytest
 
 from src.config import settings
 from src.indexer import VaultIndexer
-from src.parser import NoteChunk, ParsedNote, hash_ficha
+from src.parser import NoteChunk, ParsedNote, VaultParser, hash_ficha
 
 DB = os.environ.get("DATABASE_URL")
 pytestmark = pytest.mark.skipif(not DB, reason="DATABASE_URL ausente (rode no container: docker compose exec brain-api python -m pytest tests)")
@@ -37,6 +37,38 @@ class PoolDeUmaConexao:
 def nota(*textos) -> ParsedNote:
     return ParsedNote(file_path="__pytest__/reuso.md", title="reuso", file_hash="0" * 32, tags=[], links=[],
                       chunks=[NoteChunk(i, "reuso", t, len(t) // 4) for i, t in enumerate(textos)])
+
+
+def test_reindexacao_persiste_e_limpa_confianca_do_frontmatter(tmp_path):
+    pasta = tmp_path / "__pytest__"
+    pasta.mkdir()
+    arquivo = pasta / "confianca.md"
+    versoes = [
+        "---\ngenerated: {by: editor/1, at: 2026-11-25}\n"
+        "verified: {by: 'human:ana', at: 2026-11-26}\nstale_after: 2026-12-31\n---\n",
+        "---\ngenerated: {by: editor/2, at: 2026-11-27}\n"
+        "verified: {by: 'process:teste', at: 2026-11-28}\nstale_after: 2027-01-01\n---\n",
+        "",
+    ]
+
+    async def rodar():
+        async with await psycopg.AsyncConnection.connect(DB) as conn:
+            try:
+                indexer = VaultIndexer(str(tmp_path), PoolDeUmaConexao(conn), OllamaFalso())
+                for frontmatter in versoes:
+                    arquivo.write_text(frontmatter + "Mesmo conteúdo.", encoding="utf-8")
+                    parsed = VaultParser.parse_file(arquivo, tmp_path)
+                    await indexer.index_single_note(parsed)
+                    cur = await conn.execute("""
+                        SELECT gerado_por, gerado_em, revisao_humana_em, nivel_confianca, vencida_em
+                        FROM notes WHERE file_path = %s;
+                    """, (parsed.file_path,))
+                    assert await cur.fetchone() == (parsed.gerado_por, parsed.gerado_em, parsed.revisao_humana_em,
+                                                    parsed.nivel_confianca, parsed.vencida_em)
+            finally:
+                await conn.rollback()
+
+    asyncio.run(rodar())
 
 
 def test_so_trecho_novo_vai_para_o_ollama():

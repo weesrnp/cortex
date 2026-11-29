@@ -160,6 +160,14 @@ ALTER TABLE notes ADD COLUMN IF NOT EXISTS vigente_desde DATE;
 ALTER TABLE notes ADD COLUMN IF NOT EXISTS revogada_em DATE;
 ALTER TABLE notes ADD COLUMN IF NOT EXISTS substituida_por TEXT;           -- stem da nota que vale no lugar
 
+-- Confiança e frescor do frontmatter OKF (parser v8).
+ALTER TABLE notes
+    ADD COLUMN IF NOT EXISTS gerado_por TEXT,
+    ADD COLUMN IF NOT EXISTS gerado_em TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS revisao_humana_em TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS nivel_confianca TEXT NOT NULL DEFAULT 'unverified',
+    ADD COLUMN IF NOT EXISTS vencida_em TIMESTAMPTZ;
+
 CREATE OR REPLACE FUNCTION cortex_hybrid_search(
     query_text TEXT,
     query_vector VECTOR(1024),

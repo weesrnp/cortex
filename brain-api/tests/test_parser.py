@@ -1,5 +1,6 @@
 import hashlib
 import re
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -152,3 +153,159 @@ def test_pdf_longo_ou_sem_texto_fica_fora(tmp_path: Path):
     vazio = tmp_path / "digitalizado.pdf"
     vazio.write_bytes(_pdf([""]))
     assert VaultParser.parse_pdf(vazio, tmp_path) is None
+
+
+GERACAO = 'generated: {by: "claude-code/2.0", at: "2026-11-28T10:00:00Z"}'
+REVISAO = '{by: "human:weslei", at: "2026-11-28T12:00:00Z"}'
+MEIO_DIA = datetime(2026, 11, 28, 12, tzinfo=timezone.utc)
+
+
+def nota_okf(tmp_path, frontmatter):
+    nota = tmp_path / "nota.md"
+    nota.write_text(f"---\n{frontmatter}\n---\n# Corpo\nTexto da nota.", encoding="utf-8")
+    return VaultParser.parse_file(nota, tmp_path)
+
+
+def test_verified_aceita_mapeamento_unico(tmp_path):
+    nota = nota_okf(tmp_path, f"{GERACAO}\nverified: {REVISAO}")
+    assert nota.nivel_confianca == "human-reviewed"
+    assert nota.revisao_humana_em == MEIO_DIA
+
+
+@pytest.mark.parametrize("evento", [
+    '"human:weslei"', "true", "123",
+    '[{at: "2026-11-28T12:00:00Z"}]', '[{by: "human:weslei"}]',
+    '[{by: "", at: 2026-11-28}]', '[{by: null, at: 2026-11-28}]',
+    '[{by: "human:ana", at: "ontem"}]', '[{by: "human:", at: 2026-11-28}]',
+    '[{by: "human:ana", at: "2026-11-28T12:00:00"}]',
+    '[{by: "human:ana", at: 2026-11-28T12:00:00}]',
+])
+def test_verified_ignora_evento_invalido_com_aviso(tmp_path, caplog, evento):
+    nota = nota_okf(tmp_path, f"{GERACAO}\nverified: {evento}")
+    assert nota.revisao_humana_em is None
+    assert nota.nivel_confianca == "unverified"
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelname == "WARNING" and "verified" in caplog.text
+
+
+def test_verified_aproveita_evento_valido_da_lista_mista(tmp_path, caplog):
+    eventos = f'verified:\n  - null\n  - solto\n  - {{at: 2026-11-28}}\n  - {REVISAO}'
+    nota = nota_okf(tmp_path, f"{GERACAO}\n{eventos}")
+    assert nota.nivel_confianca == "human-reviewed"
+    assert nota.revisao_humana_em == MEIO_DIA
+    assert sum(r.levelname == "WARNING" and "verified" in r.message for r in caplog.records) == 3
+
+
+@pytest.mark.parametrize("valor", ["null", '""', "[]"])
+def test_opcionais_vazios_equivalem_a_ausentes(tmp_path, caplog, valor):
+    nota = nota_okf(tmp_path, f"{GERACAO}\nverified: {valor}\nstale_after: {valor}")
+    assert nota.nivel_confianca == "unverified"
+    assert nota.revisao_humana_em is None and nota.vencida_em is None
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(("valor", "avisa"), [
+    ("null", False), ('""', False), ("{}", False), ("[]", False),
+    ('{at: "2026-11-28T10:00:00Z"}', True), ('"claude-code/2.0"', True),
+])
+def test_generated_ausente_ou_sem_ator(tmp_path, caplog, valor, avisa):
+    nota = nota_okf(tmp_path, f"generated: {valor}")
+    assert nota.gerado_por is None and nota.gerado_em is None
+    assert bool(caplog.records) == avisa
+    if avisa:
+        assert caplog.records[0].levelname == "WARNING" and "generated" in caplog.text
+
+
+@pytest.mark.parametrize("geracao", ["2026-11-28", '"2026-11-28"'])
+@pytest.mark.parametrize("revisao", ['"2026-11-28T00:00:00Z"', "2026-11-28", '"2026-11-28"'])
+def test_datas_puras_e_revisao_no_instante_da_geracao(tmp_path, geracao, revisao):
+    nota = nota_okf(tmp_path, f'generated: {{by: "claude-code/2.0", at: {geracao}}}\n'
+                              f'verified: {{by: "human:weslei", at: {revisao}}}')
+    assert nota.gerado_em == nota.revisao_humana_em == MEIO_DIA.replace(hour=0)
+    assert nota.nivel_confianca == "human-reviewed"
+
+
+@pytest.mark.parametrize(("outro", "nivel"), [
+    ("", "unverified"), ('\n  - {by: "team:saude", at: "2026-11-28T16:00:00Z"}', "machine-confirmed"),
+])
+def test_revisao_anterior_e_historica(tmp_path, outro, nivel):
+    nota = nota_okf(tmp_path, 'generated: {by: "claude-code/2.0", at: "2026-11-28T15:00:00Z"}\n'
+                              f'verified:\n  - {REVISAO}{outro}')
+    assert nota.revisao_humana_em is None
+    assert nota.nivel_confianca == nivel
+    assert nota.chunks[0].metadata["okf_revisao_humana_anterior"] is True
+
+
+def test_sem_generated_vale_a_revisao_humana_mais_recente_independente_da_ordem(tmp_path):
+    nota = nota_okf(tmp_path, f'verified:\n  - {REVISAO}\n'
+                              '  - {by: "human:ana", at: 2026-11-28T08:00:00-03:00}\n'
+                              '  - {by: "process:teste", at: 2026-11-29}')
+    assert nota.gerado_por is None
+    assert nota.nivel_confianca == "human-reviewed" and nota.revisao_humana_em == MEIO_DIA
+
+
+@pytest.mark.parametrize("valor", ['"2026-11-28T10:00:00"', "2026-11-28T10:00:00"])
+def test_generated_sem_fuso_preserva_apenas_autoria(tmp_path, caplog, valor):
+    nota = nota_okf(tmp_path, f'generated: {{by: "claude-code/2.0", at: {valor}}}\nverified: {REVISAO}')
+    assert nota.gerado_por == "claude-code/2.0" and nota.gerado_em is None
+    assert caplog.records[0].levelname == "WARNING" and "generated.at" in caplog.text
+
+
+@pytest.mark.parametrize("valor", [
+    '"2099-12-31T23:59:59"', "2099-12-31T23:59:59", '"daqui a 30 dias"', '"2026-02-30"',
+    "2026-02-30", "12345", "true", "{ano: 2026}", '"2099-12-31T23:59:59+00:60"',
+    "2099-12-31T23:59:59+00:60", "!!timestamp ontem",
+])
+def test_stale_after_ilegivel_esta_vencida(tmp_path, caplog, valor):
+    nota = nota_okf(tmp_path, f"{GERACAO}\nverified: {REVISAO}\nstale_after: {valor}")
+    assert nota.vencida_em is not None and nota.vencida_em <= datetime.now(timezone.utc)
+    assert nota.nivel_confianca == "human-reviewed"
+    assert caplog.records[0].levelname == "WARNING" and "stale_after" in caplog.text
+
+
+@pytest.mark.parametrize(("valor", "hora_utc"), [
+    ('"2026-12-31"', 0), ("2026-12-31", 0),
+    ('"2026-12-31T18:00:00-03:00"', 21), ("2026-12-31T18:00:00-03:00", 21),
+])
+def test_stale_after_guarda_limite_utc(tmp_path, valor, hora_utc):
+    nota = nota_okf(tmp_path, f"stale_after: {valor}")
+    assert nota.vencida_em == datetime(2026, 12, 31, hora_utc, tzinfo=timezone.utc)
+    assert nota.vencida_em.utcoffset().total_seconds() == 0
+
+
+@pytest.mark.parametrize("status", ["periciado_completo", "draft", "desconhecido", "123", '["ativo"]',
+                                    "ativo", "stable", "null", '""'])
+def test_status_do_vault_nao_revoga(tmp_path, status):
+    vig = nota_okf(tmp_path, f"status: {status}").vigencia
+    assert vig["revogada_em"] is None and vig["substituida_por"] is None
+
+
+@pytest.mark.parametrize(("campos", "substituta"), [
+    ("", None), ('superseded_by: /normas/portaria.md', "portaria"),
+    ('superseded_by: "[[normas/portaria|nova]]"', "portaria"),
+    ("revogada_em: 2099-12-31", None), ('revogada_em: "ilegível"', None),
+])
+def test_status_deprecated_ativa_revogacao(tmp_path, campos, substituta):
+    vig = nota_okf(tmp_path, f"status: deprecated\n{campos}").vigencia
+    assert vig["substituida_por"] == substituta
+    if vig["revogada_em"] is None:
+        assert substituta is not None
+    else:
+        assert vig["revogada_em"] <= date.today()
+
+
+def test_extensoes_nao_interferem_nos_campos_conhecidos(tmp_path):
+    nota = nota_okf(tmp_path, 'title: Portaria\ntags: [norma]\nx-fonte: externa\n'
+                              'generated: {by: "claude-code/2.0", at: 2026-11-28T10:00:00Z, x-modelo: opus}\n'
+                              'verified: [{by: "human:weslei", at: 2026-11-28T12:00:00Z, x-origem: maestri}]')
+    assert nota.title == "Portaria" and nota.tags == ["norma"]
+    assert nota.gerado_por == "claude-code/2.0" and nota.gerado_em == MEIO_DIA.replace(hour=10)
+    assert nota.revisao_humana_em == MEIO_DIA and nota.nivel_confianca == "human-reviewed"
+
+
+@pytest.mark.parametrize("frontmatter", ["- item1\n- item2", "generated: [quebrado"])
+def test_frontmatter_invalido_indexa_o_corpo(tmp_path, frontmatter):
+    nota = nota_okf(tmp_path, frontmatter)
+    assert nota.gerado_por is None and nota.nivel_confianca == "unverified"
+    assert nota.title == "Corpo"
+    assert [c.content for c in nota.chunks] == ["[Corpo > Corpo]\nTexto da nota."]

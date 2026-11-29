@@ -2,11 +2,13 @@ import io
 import logging
 import re
 import hashlib
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Tuple
 import frontmatter
+import yaml
+from frontmatter.default_handlers import SafeLoader, YAMLHandler
 
 from .config import perfil
 
@@ -30,6 +32,11 @@ class ParsedNote:
     chunks: List[NoteChunk]
     # vigente_desde / revogada_em (date) e substituida_por (stem da nota nova) vindos do frontmatter; ausente = None
     vigencia: Dict[str, Any] = field(default_factory=dict)
+    gerado_por: Optional[str] = None
+    gerado_em: Optional[datetime] = None
+    revisao_humana_em: Optional[datetime] = None
+    nivel_confianca: str = "unverified"
+    vencida_em: Optional[datetime] = None
 
     def ficha(self) -> str:
         return texto_ficha(self.title, self.file_path, [(c.heading_hierarchy, c.content) for c in self.chunks])
@@ -37,12 +44,127 @@ class ParsedNote:
 # Entra no file_hash: mudar a divisão em trechos → subir a versão, e o próximo scan reindexa o vault sozinho
 # (o indexador reaproveita o vetor de todo trecho com texto igual). v5 = v1 + PREAMBULO + CERCAS, medidas uma a uma
 # na busca; títulos pais (v2) e corte de parágrafo gigante pioraram a busca.
-PARSER_VERSION = "7"  # 7: vigência do frontmatter em notes; 6: links sem a barra de tabela e sem os de código
-                      # (trechos iguais ao v5 nos dois: vetores reaproveitados, a reindexação só regrava as notas)
+PARSER_VERSION = "8"  # 8: confiança, frescor e status OKF; 7: vigência do frontmatter em notes; 6: links sem a
+                      # barra de tabela e sem os de código (trechos iguais ao v5 nos três: vetores reaproveitados,
+                      # a reindexação só regrava as notas)
 PDF_PARSER_VERSION = "1"  # entra no file_hash dos PDFs (parse_pdf): mudar o corte em trechos → subir
 
 
 RE_CABECALHO_TRECHO = re.compile(r"^\[[^\]]*\]\n")
+
+# Valores fixos para que reindexar a mesma nota produza o mesmo resultado.
+VENCIMENTO_ILEGIVEL = datetime(1970, 1, 1, tzinfo=timezone.utc)
+REVOGADA_SEM_DATA = date.min
+RE_INSTANTE_OKF = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]))?"
+)
+
+
+class _LeitorYaml(SafeLoader):
+    """Uma data impossível sem aspas deve invalidar o campo, não o frontmatter inteiro."""
+
+    def timestamp(self, node):
+        # O construtor do PyYAML normaliza +00:60 para +01:00 antes da validação.
+        if re.search(r"[+-][0-9]{1,2}:[6-9][0-9]$", node.value):
+            return node.value
+        try:
+            return self.construct_yaml_timestamp(node)
+        except (ValueError, OverflowError, AttributeError):
+            return self.construct_scalar(node)
+
+
+_LeitorYaml.add_constructor("tag:yaml.org,2002:timestamp", _LeitorYaml.timestamp)
+
+
+class _YamlDaNota(YAMLHandler):
+    def load(self, fm, **kwargs):
+        try:
+            return super().load(fm, Loader=_LeitorYaml)
+        except yaml.YAMLError:
+            return {}  # com delimitadores reconhecidos, indexa só o corpo
+
+
+YAML_DA_NOTA = _YamlDaNota()
+
+
+def _instante_okf(valor) -> Optional[datetime]:
+    """Data no início do dia UTC ou instante com fuso (§5), sempre comparáveis."""
+    try:
+        if isinstance(valor, str):
+            if not RE_INSTANTE_OKF.fullmatch(valor):
+                return None
+            if len(valor) == 10:
+                valor = date.fromisoformat(valor)
+            else:
+                valor = datetime.fromisoformat(valor.upper().replace("Z", "+00:00"))
+        if isinstance(valor, datetime):
+            return valor.astimezone(timezone.utc) if valor.tzinfo is not None else None
+        if isinstance(valor, date):
+            return datetime.combine(valor, time.min, timezone.utc)
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def _ator(evento) -> Optional[str]:
+    ator = evento.get("by") if isinstance(evento, dict) else None
+    if isinstance(ator, str):
+        ator = ator.strip()
+        if ator and ator != "human:":
+            return ator
+    return None
+
+
+def _confianca(fm: dict, caminho: str, meta: dict) -> dict:
+    """Selo por nota. A busca distingue revisão vencida de revisão ausente pelos metadados do trecho."""
+    gerado_por = gerado_em = revisao_humana_em = None
+    generated = fm.get("generated")
+    if generated not in (None, "", [], {}):
+        gerado_por = _ator(generated)
+        if gerado_por is None:
+            logger.warning("generated ignorado em %s: by ausente ou inválido", caminho)
+        else:
+            at = generated.get("at")
+            gerado_em = _instante_okf(at)
+            if at not in (None, "", []) and gerado_em is None:
+                logger.warning("generated.at inválido em %s: use data ou data-hora com fuso", caminho)
+
+    verified = fm.get("verified")
+    eventos = [] if verified in (None, "", []) else verified
+    if not isinstance(eventos, list):
+        eventos = [eventos]
+    nivel = "unverified"
+    revisao_anterior = False
+    for evento in eventos:
+        ator = _ator(evento)
+        instante = _instante_okf(evento.get("at")) if isinstance(evento, dict) else None
+        if ator is None or instante is None:
+            logger.warning("evento verified ignorado em %s: requer by e at válidos", caminho)
+            continue
+        humana = ator.startswith("human:")
+        if gerado_por is not None and (gerado_em is None or instante < gerado_em):
+            if humana and gerado_em is not None:
+                revisao_anterior = True
+            continue
+        if humana:
+            if revisao_humana_em is None or instante > revisao_humana_em:
+                revisao_humana_em = instante
+            nivel = "human-reviewed"
+        elif nivel == "unverified":
+            nivel = "machine-confirmed"
+    if revisao_anterior and revisao_humana_em is None:
+        meta["okf_revisao_humana_anterior"] = True
+
+    vencida_em = None
+    stale_after = fm.get("stale_after")
+    if stale_after not in (None, "", []):
+        vencida_em = _instante_okf(stale_after)
+        if vencida_em is None:
+            logger.warning("stale_after inválido em %s: nota vencida", caminho)
+            vencida_em = VENCIMENTO_ILEGIVEL
+    return dict(gerado_por=gerado_por, gerado_em=gerado_em, revisao_humana_em=revisao_humana_em,
+                nivel_confianca=nivel, vencida_em=vencida_em)
 
 
 def texto_ficha(title: str, file_path: str, trechos: List[Tuple[str, str]]) -> str:
@@ -121,7 +243,16 @@ class VaultParser:
                 vig[campo] = cls._data(valor)
                 if vig[campo] is None:
                     logger.warning("vigência ignorada em %s: %s=%r não é data (use AAAA-MM-DD)", rel_path, campo, valor)
-                    return {"vigente_desde": None, "revogada_em": None, "substituida_por": None}
+                    vig = {"vigente_desde": None, "revogada_em": None}
+                    nova = None
+                    break
+        if fm_data.get("status") == "deprecated":
+            # A coluna de vigência já revoga com data passada ou com substituta sem data.
+            # Status explícito vale agora, mesmo com revogação agendada para o futuro.
+            if vig["revogada_em"] is not None and vig["revogada_em"] > date.today():
+                vig["revogada_em"] = None
+            if vig["revogada_em"] is None and not nova:
+                vig["revogada_em"] = REVOGADA_SEM_DATA
         return {**vig, "substituida_por": nova}
 
     @classmethod
@@ -189,8 +320,8 @@ class VaultParser:
         rel_path = str(path.relative_to(base_vault_path)).replace("\\", "/")
 
         try:
-            post = frontmatter.loads(raw_content)
-            body, fm_data = post.content, post.metadata
+            handler = YAML_DA_NOTA if YAML_DA_NOTA.detect(raw_content.lstrip()) else None
+            fm_data, body = frontmatter.parse(raw_content, handler=handler)
         except Exception:  # YAML inválido no frontmatter: indexa o texto bruto
             body, fm_data = raw_content, {}
 
@@ -224,7 +355,9 @@ class VaultParser:
                 links.add(target)
 
         # Heading-First Chunking
-        chunks = cls._chunk_by_headings(title, body, cls._meta(body))
+        meta = cls._meta(body)
+        confianca = _confianca(fm_data, rel_path, meta)
+        chunks = cls._chunk_by_headings(title, body, meta)
 
         return ParsedNote(
             file_path=rel_path,
@@ -234,6 +367,7 @@ class VaultParser:
             links=list(links),
             chunks=chunks,
             vigencia=cls._vigencia(fm_data, rel_path),
+            **confianca,
         )
 
     @classmethod

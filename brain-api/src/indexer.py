@@ -224,8 +224,9 @@ class VaultIndexer:
                     # Upsert da nota mestre
                     await cur.execute("""
                         INSERT INTO notes (file_path, title, file_hash, ficha_embedding, ficha_hash,
-                                           vigente_desde, revogada_em, substituida_por, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                                           vigente_desde, revogada_em, substituida_por, gerado_por, gerado_em,
+                                           revisao_humana_em, nivel_confianca, vencida_em, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                         ON CONFLICT (file_path) DO UPDATE SET
                             title = EXCLUDED.title,
                             file_hash = EXCLUDED.file_hash,
@@ -234,11 +235,17 @@ class VaultIndexer:
                             vigente_desde = EXCLUDED.vigente_desde,
                             revogada_em = EXCLUDED.revogada_em,
                             substituida_por = EXCLUDED.substituida_por,
+                            gerado_por = EXCLUDED.gerado_por,
+                            gerado_em = EXCLUDED.gerado_em,
+                            revisao_humana_em = EXCLUDED.revisao_humana_em,
+                            nivel_confianca = EXCLUDED.nivel_confianca,
+                            vencida_em = EXCLUDED.vencida_em,
                             updated_at = NOW()
                         RETURNING id;
                     """, (parsed.file_path, parsed.title, parsed.file_hash, str(ficha_vetor), hash_ficha(ficha),
                           parsed.vigencia.get("vigente_desde"), parsed.vigencia.get("revogada_em"),
-                          parsed.vigencia.get("substituida_por")))
+                          parsed.vigencia.get("substituida_por"), parsed.gerado_por, parsed.gerado_em,
+                          parsed.revisao_humana_em, parsed.nivel_confianca, parsed.vencida_em))
                     note_id = (await cur.fetchone())[0]
 
                     # Remove chunks e links anteriores para recriação limpa
