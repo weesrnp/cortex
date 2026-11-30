@@ -26,30 +26,40 @@ Obsidian.
 
 Cortex connects the two.
 
-- **Uses the vault you already have.** Notes, PDFs and `[[links]]` become a search index. The vault stays the source
-  of truth: the index can be rebuilt from it at any time.
-- **Everything stays on your machine.** Embeddings from local Ollama, database in Docker, ports on 127.0.0.1 only,
-  nothing loaded from outside in the explorer, and personal ID numbers masked in responses and in what agents write
-  (Brazilian CPF and CNS with a valid check digit). Fine for vaults you would
-  never send to a cloud service.
-- **Search you can measure.** Vectors, keywords and a per-note summary card, fused by RRF and expanded through the link
-  graph. Every search change goes through evaluation questions before it lands.
-- **The agent knows when it doesn't know.** When the vault probably lacks the answer, search says so, and the agent
-  does not improvise from loose fragments.
-- **Memory the agent writes back to.** New notes and technical decisions become `.md` files in your vault, with the
-  previous version kept. A maintenance report points out duplicates, orphans, broken links and unanswered questions.
-- **One core, many domains.** Acronyms, folders, fixed facts and evaluation questions live in a per-domain profile.
-  The code is the same for work, study or personal notes.
+- It uses the vault you already have. Notes, PDFs and `[[links]]` become a search index, and the vault stays the
+  source of truth: the index can be rebuilt from it at any time.
+- Everything stays on your machine. Embeddings come from local Ollama, the database runs in Docker, ports listen on
+  127.0.0.1 only and the explorer loads nothing from outside. Brazilian CPF and CNS numbers with a valid check digit
+  are masked in responses and in what agents write. You can use it with vaults you would never send to a cloud service.
+- Search is measured. Vectors, keywords and a per-note summary card are fused by RRF and expanded through the link
+  graph, and every search change goes through evaluation questions before it lands.
+- The agent knows when it doesn't know. When the vault probably lacks the answer, search says so, and the agent does
+  not improvise from loose fragments.
+- The agent also knows what to trust. Results warn when a note was written by an agent and nobody reviewed it, when
+  it has expired, or when it was revoked, and then they point to the note that replaces it.
+- The agent writes back. New notes and technical decisions become `.md` files in your vault, with the previous
+  version kept and the author recorded in the frontmatter. A maintenance report points out duplicates, orphans,
+  broken links, unanswered questions and agent notes waiting for review.
+- One core serves many domains. Acronyms, folders, fixed facts and evaluation questions live in a per-domain profile,
+  and the code is the same for work, study or personal notes.
 
 ## Features
 
 - Hybrid search with three ranked lists fused by RRF: chunk vectors, Portuguese full-text search, and a per-note
   summary card (title, folder, section names and the opening text). Results are then expanded through `[[wiki-links]]`.
 - Low-confidence warning when the vault probably does not contain the answer.
-- MCP server with 9 tools: `brain_search`, `brain_recall`, `brain_graph`, `brain_list`, `brain_store`,
-  `brain_record_decision`, `brain_historico` (note history), `brain_feedback` and `brain_consolidar` (maintenance report).
-- Self-maintaining memory: `brain_store` keeps the previous version of a note (`.cortex_historico/`), `brain_feedback`
-  records whether a search helped, and `brain_consolidar` returns a read-only maintenance report.
+- MCP server with 10 tools: `brain_search`, `brain_recall`, `brain_graph`, `brain_list`, `brain_store`,
+  `brain_record_decision`, `brain_historico` (note history), `brain_feedback`, `brain_revisar` (human review) and
+  `brain_consolidar` (maintenance report).
+- Self-maintaining memory: `brain_store` keeps the previous version of a note (`.cortex_historico/`) and records who
+  wrote it, `brain_feedback` records whether a search helped, `brain_revisar` records that a person checked the note,
+  and `brain_consolidar` returns a read-only maintenance report.
+- Trust and freshness in the frontmatter, following
+  [OKF v0.3](https://github.com/open-knowledge-format/open-knowledge-format): who wrote the note (`generated`), who
+  reviewed it (`verified`) and until when it holds (`stale_after`). See "Trust and freshness".
+- Validity: a revoked note stays in the index, is ranked lower, and shows up with a warning and with its replacement
+  right after it.
+- Topic guard: the profile can make `brain_store` refuse notes that belong to another domain (`fora_do_vault`).
 - REST API: `/health`, `/search`, `/recall/{title}`, `/graph/traverse`, `/graph/path` and `/consolidar`.
 - Web explorer at `/explorer`: search with a per-list breakdown and the link graph.
 - Incremental indexing: only changed notes go back to Ollama, and chunks with identical text reuse their vectors.
@@ -131,10 +141,10 @@ The code in `brain-api/src` is the same for any subject. Everything specific to 
 
 | File | Purpose |
 |---|---|
-| `perfil.yaml` | MCP server name and title, vault description, domain, sample query, extra rules, embedding instruction, metadata regexes (shown as tags in the explorer), official folders, thresholds and frontmatter validity keys |
+| `perfil.yaml` | MCP server name and title, vault description, domain, sample query, extra rules, embedding instruction, metadata regexes (shown as tags in the explorer), official folders, thresholds, frontmatter validity keys, reranking (`decisao`) and topic guard (`fora_do_vault`) |
 | `siglas.yaml` | Acronym glossary. The question gets "(ACRONYM: expansion)" appended before embedding, both ways |
 | `instrucoes.md` | Text added to the MCP instructions: folder map, fixed facts |
-| `perguntas.yaml` | Evaluation questions (`principais`, `conferencia`, `pdfs`) and questions the vault cannot answer (`fora`) |
+| `perguntas.yaml` | Evaluation questions (`principais`, `conferencia`, `pdfs` or a set with any name you choose, measured with `--conjunto`) and questions the vault cannot answer (`fora`) |
 
 With `PERFIL=` empty in `.env`, Cortex runs neutral: no acronyms, no metadata, generic instructions. A profile name
 that does not exist stops startup.
@@ -159,8 +169,11 @@ docker compose exec brain-api python tests/avaliar_feedback.py     # real questi
 ```
 
 Write the questions before touching the search and do not tune the `conferencia` set after measuring: it checks that
-a gain on `principais` is not overfitting. On a real vault with about 550 notes and 6,700 chunks, the 46 main questions
-give MRR 0.700, with the right note in the top 5 for 38 of them.
+a gain on `principais` is not overfitting. On a real vault with about 610 notes and 6,900 chunks, the 42 main questions
+give MRR 0.815 without reranking.
+
+Exact ties in RRF are broken by the internal order of the chunks. Reindexing a note can swap the position of a tied
+question, so a one-question difference between two runs means nothing.
 
 ## Tests
 
@@ -212,9 +225,36 @@ vault (.md and .pdf) ──► parser (chunks by heading, note card, profile met
   say it was revoked and which note applies (`substituida_por: "[[New note]]"`). With `vigente_desde` in the future,
   the warning says when it starts to apply, without demoting it. English keys also work (`revoked_at`,
   `superseded_by`, `valid_from`), and the profile can rename them (`vigencia:` in `perfil.yaml`). The note is read
-  again when the file changes, so editing the frontmatter is enough.
+  again when the file changes, so editing the frontmatter is enough. When a revoked note shows up, the note in its
+  `substituida_por` comes right after it, without going over the search limit (5 by default). `status: deprecated` also counts as revoked.
 - Searches through the API and MCP go to `search_log`, with the question masked. This feeds `brain_consolidar` and
   `avaliar_feedback.py`. The log and feedback do not come from the vault: deleting the database volume deletes them.
+
+## Trust and freshness
+
+Each note can say in its frontmatter who wrote it, who reviewed it and until when it holds. The fields follow
+[OKF v0.3](https://github.com/open-knowledge-format/open-knowledge-format):
+
+```yaml
+generated: {by: claude-code/2.1, at: 2026-11-29T14:02:00Z}
+verified:
+  - {by: human:ana, at: 2026-11-30T09:15:00Z}
+stale_after: 2026-12-31
+```
+
+- `brain_store` and `brain_record_decision` write `generated` on their own, with the MCP client name and the time.
+  The rest of the frontmatter is kept as it was, and a `verified` sent by the agent is dropped: an agent does not
+  review its own note.
+- `brain_revisar(titulo, revisor)` appends `{by: human:<revisor>, at: now}` to `verified` without changing the text.
+  The MCP instructions tell the agent to use it only when you ask.
+- In search, recall, the API and the explorer, a note gets a warning when an agent wrote it and nobody reviewed it
+  ("⚠ SEM REVISÃO HUMANA"), when the review is older than the last text change ("⚠ REVISADA ANTES DA ÚLTIMA
+  MUDANÇA"), and when `stale_after` has passed ("⚠ VENCIDA desde ..."). An unreadable date counts as expired.
+- The warnings do not change the order of results. A note without `generated`, such as the ones you wrote yourself,
+  gets no warning.
+- `brain_consolidar` lists agent notes without review and expired notes, the most searched ones first.
+- The API also returns `nivel_confianca` (`unverified`, `machine-confirmed` or `human-reviewed`) and
+  `avisos_confianca`.
 
 ## Configuration
 
@@ -235,6 +275,22 @@ Variables live in `.env` (see `.env.example`) and reach Cortex through compose. 
 | `LOW_CONFIDENCE_THRESHOLD` / `AUTO_LINK_THRESHOLD` | 0.62 / 0.70 | Thresholds (the profile sets them too; the variable wins) |
 | `REVOGADA_PESO` | 0.5 | Multiplies the RRF of a revoked note (0 to 1); 1 only warns, without changing the order |
 | `FUSO` | empty (UTC in Docker) | Time zone for "today" in validity checks, e.g. `America/Sao_Paulo` |
+| `MCP_ALLOWED_HOSTS` | empty (localhost only) | Hosts accepted by the HTTP MCP, comma separated (e.g. `127.0.0.1:*,192.168.0.10:*`). Needed when Cortex runs on a server and the agent is on another machine |
+
+Port 5433 may already be taken (another Postgres, or systems that use that port, such as Brazil's e-SUS PEC). In that
+case, change `POSTGRES_PORT` in `.env`.
+
+### Optional reranking
+
+Reranking is off by default. To turn it on, set `DECISAO_ATIVA=true` and make the key available to the process, in the
+variable named by `DECISAO_CHAVE_ENV` (default `TYPESAFE_API_KEY`). `DECISAO_URL` (default
+`https://api.typesafe.ai/v1/systemone`) and `DECISAO_MODELO` (default `jev-1.13.0`) choose the service;
+`DECISAO_N` (20), `DECISAO_TIMEOUT_S` (3) and `DECISAO_ENUNCIADO` set the number of candidates, the timeout and the
+instruction. The profile can set `decisao: {n: 20, enunciado: "..."}`, and explicit variables take precedence. In the
+container, the variables must be available to the API process. The question and the chunks are sent to the
+configured service. Without a key, or if the service fails, search keeps its usual order, and the state goes to
+`search_log.filtros`. With reranking on, confidence uses the highest cosine among the candidates retrieved before
+reranking.
 
 The Postgres password applies when the volume is created. To change it later, use `ALTER USER` or delete the volume.
 

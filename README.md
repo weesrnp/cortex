@@ -23,30 +23,38 @@ escrito no Obsidian.
 
 O Cortex liga as duas pontas.
 
-- **Usa o cofre que você já tem.** Notas, PDFs e `[[links]]` viram um índice de busca. O cofre continua sendo a fonte
-  da verdade: o índice se reconstrói a partir dele a qualquer momento.
-- **Tudo fica na sua máquina.** Vetores pelo Ollama local, banco em Docker, portas só em 127.0.0.1, explorer sem
-  nada carregado de fora e números de documento pessoais mascarados nas respostas e no que os agentes gravam (CPF e
-  CNS com dígito verificador válido). Serve para cofres que você nunca
-  mandaria para a nuvem.
-- **Busca que se mede.** Vetor, palavras e uma ficha por nota, fundidos por RRF e expandidos pelo grafo de links. Cada
-  mudança na busca passa por perguntas de avaliação antes de entrar.
-- **O agente sabe quando não sabe.** Se o cofre provavelmente não tem a resposta, a busca avisa, e o agente não inventa
-  a partir de trechos soltos.
-- **Memória que o agente também escreve.** Notas novas e decisões técnicas viram arquivos `.md` no seu cofre, com a
-  versão anterior guardada. Um relatório de faxina aponta duplicatas, órfãs, links quebrados e perguntas sem resposta.
-- **Um núcleo, várias áreas.** Siglas, pastas, fatos fixos e perguntas de avaliação ficam num perfil por área. O código
-  é o mesmo para trabalho, estudo ou vida pessoal.
+- Usa o cofre que você já tem. Notas, PDFs e `[[links]]` viram um índice de busca, e o cofre continua sendo a fonte da
+  verdade: o índice se reconstrói a partir dele a qualquer momento.
+- Tudo fica na sua máquina. Os vetores saem do Ollama local, o banco roda em Docker, as portas escutam só em
+  127.0.0.1 e o explorer não carrega nada de fora. CPF e CNS com dígito verificador válido saem mascarados nas
+  respostas e no que os agentes gravam. Dá para usar com cofres que você nunca mandaria para a nuvem.
+- A busca é medida. Vetor, palavras e uma ficha por nota são fundidos por RRF e expandidos pelo grafo de links, e
+  cada mudança na busca passa por perguntas de avaliação antes de entrar.
+- O agente sabe quando não sabe. Se o cofre provavelmente não tem a resposta, a busca avisa, e o agente não inventa a
+  partir de trechos soltos.
+- O agente também sabe em que confiar. A resposta avisa quando a nota foi escrita por um agente e ninguém revisou,
+  quando venceu ou quando foi revogada, e nesse caso aponta a nota que vale.
+- O agente também escreve. Notas novas e decisões técnicas viram arquivos `.md` no seu cofre, com a versão anterior
+  guardada e a autoria marcada no frontmatter. Um relatório de faxina aponta duplicatas, órfãs, links quebrados,
+  perguntas sem resposta e notas de agente que esperam revisão.
+- Um núcleo serve para várias áreas. Siglas, pastas, fatos fixos e perguntas de avaliação ficam num perfil por área,
+  e o código é o mesmo para trabalho, estudo ou vida pessoal.
 
 ## O que ele faz
 
 - Busca híbrida com três vias fundidas por RRF: vetor dos trechos, busca textual em português (FTS) e uma ficha por
   nota (título, pasta, seções e começo do texto). Depois expande pelos `[[wiki-links]]`.
 - Aviso de baixa confiança quando o cofre provavelmente não tem a resposta, para o agente não inventar.
-- Servidor MCP com 9 ferramentas: `brain_search`, `brain_recall`, `brain_graph`, `brain_list`, `brain_store`,
-  `brain_record_decision`, `brain_historico`, `brain_feedback` e `brain_consolidar`.
-- Memória que se mantém: `brain_store` guarda a versão anterior da nota (`.cortex_historico/`), `brain_feedback`
-  registra se a busca resolveu e `brain_consolidar` devolve um relatório de faxina (só leitura).
+- Servidor MCP com 10 ferramentas: `brain_search`, `brain_recall`, `brain_graph`, `brain_list`, `brain_store`,
+  `brain_record_decision`, `brain_historico`, `brain_feedback`, `brain_revisar` e `brain_consolidar`.
+- Memória que se mantém: `brain_store` guarda a versão anterior da nota (`.cortex_historico/`) e marca quem a
+  escreveu, `brain_feedback` registra se a busca resolveu, `brain_revisar` registra que uma pessoa conferiu a nota e
+  `brain_consolidar` devolve um relatório de faxina (só leitura).
+- Selo de confiança e validade no frontmatter, no formato do [OKF v0.3](https://github.com/open-knowledge-format/open-knowledge-format): quem escreveu
+  (`generated`), quem revisou (`verified`) e até quando a nota vale (`stale_after`). Veja "Confiança e validade".
+- Vigência: nota revogada continua no índice, é rebaixada e aparece com o aviso e com a nota que a substitui logo
+  depois dela.
+- Trava por assunto: o perfil pode recusar no `brain_store` notas de outra área (`fora_do_vault`).
 - API REST: `/health`, `/search`, `/recall/{titulo}`, `/graph/traverse`, `/graph/path` e `/consolidar`.
 - Explorer web em `/explorer`: busca com o diagnóstico de cada via e o grafo de links.
 - Indexação incremental: só o que mudou volta para o Ollama, e trecho com texto igual reaproveita o vetor.
@@ -128,10 +136,10 @@ arquivos são opcionais:
 
 | Arquivo | Para quê |
 |---|---|
-| `perfil.yaml` | Nome do servidor MCP e título, descrição do cofre, domínio, exemplo de pergunta, regras extras, instrução do modelo de embedding, regex de metadados (viram etiquetas no explorer), pastas oficiais, limiares e chaves de vigência do frontmatter |
+| `perfil.yaml` | Nome do servidor MCP e título, descrição do cofre, domínio, exemplo de pergunta, regras extras, instrução do modelo de embedding, regex de metadados (viram etiquetas no explorer), pastas oficiais, limiares, chaves de vigência do frontmatter, reranque (`decisao`) e trava por assunto (`fora_do_vault`) |
 | `siglas.yaml` | Glossário. A pergunta ganha "(SIGLA: extenso)" no fim antes de virar vetor, nos dois sentidos |
 | `instrucoes.md` | Texto que entra nas instruções do MCP: mapa das pastas, fatos fixos |
-| `perguntas.yaml` | Perguntas de avaliação (`principais`, `conferencia`, `pdfs`) e perguntas que o cofre não responde (`fora`) |
+| `perguntas.yaml` | Perguntas de avaliação (`principais`, `conferencia`, `pdfs` ou um conjunto com o nome que você quiser, medido com `--conjunto`) e perguntas que o cofre não responde (`fora`) |
 
 Com `PERFIL=` vazio no `.env`, o Cortex roda neutro: sem siglas, sem metadados e com instruções genéricas. Um perfil
 que não existe impede a subida, para você não rodar sem as regras da área sem perceber.
@@ -155,8 +163,11 @@ docker compose exec brain-api python tests/avaliar_feedback.py     # perguntas r
 ```
 
 Escreva as perguntas antes de mexer na busca e não ajuste as da `conferencia` depois de medir: elas servem para
-conferir se um ganho nas `principais` não é ajuste às próprias perguntas. Num cofre real com cerca de 550 notas e
-6.700 trechos, as 46 perguntas principais dão MRR 0,700, com a nota certa no top-5 em 38 delas.
+conferir se um ganho nas `principais` não é ajuste às próprias perguntas. Num cofre real com cerca de 610 notas e
+6.900 trechos, as 42 perguntas principais dão MRR 0,815 sem o reranque.
+
+Empates exatos no RRF são desempatados pela ordem interna dos trechos. Reindexar uma nota pode trocar a posição de
+uma pergunta empatada, então uma diferença de uma pergunta entre duas medições não quer dizer nada.
 
 ## Testes
 
@@ -211,9 +222,35 @@ cofre (.md e .pdf) ──► parser (trechos por cabeçalho, ficha da nota, meta
   `perfil.yaml` pode trocar os nomes (`vigencia:`). A nota é
   lida de novo quando o arquivo muda, então basta editar o frontmatter. Com o reranque ligado (`DECISAO_ATIVA`), a
   revogada que ficou entre os primeiros resultados aparece depois das notas vigentes desse grupo, com o aviso; as
-  outras revogadas vão para o fim da lista.
+  outras revogadas vão para o fim da lista. Quando a revogada aparece, a nota do `substituida_por` vem logo depois
+  dela, sem passar do limite da busca (5 por padrão). `status: deprecated` também conta como revogada.
 - As buscas pela API e pelo MCP vão para `search_log`, com a pergunta já mascarada. É a base do `brain_consolidar` e do
   `avaliar_feedback.py`. O log e o feedback não vêm do cofre: apagar o volume do banco apaga os dois.
+
+## Confiança e validade
+
+Cada nota pode dizer no frontmatter quem a escreveu, quem a revisou e até quando vale. Os campos seguem o
+[OKF v0.3](https://github.com/open-knowledge-format/open-knowledge-format):
+
+```yaml
+generated: {by: claude-code/2.1, at: 2026-11-29T14:02:00Z}
+verified:
+  - {by: human:ana, at: 2026-11-30T09:15:00Z}
+stale_after: 2026-12-31
+```
+
+- O `brain_store` e o `brain_record_decision` escrevem o `generated` sozinhos, com o nome do cliente MCP e a hora. O
+  resto do frontmatter fica como estava, e um `verified` mandado pelo agente é descartado: agente não revisa a
+  própria nota.
+- O `brain_revisar(titulo, revisor)` acrescenta `{by: human:<revisor>, at: agora}` ao `verified` sem mudar o texto.
+  As instruções do MCP dizem ao agente para usar só quando você pedir.
+- Na busca, no recall, na API e no explorer, a nota leva um aviso quando foi escrita por um agente e ninguém revisou
+  ("⚠ SEM REVISÃO HUMANA"), quando a revisão é anterior à última mudança do texto ("⚠ REVISADA ANTES DA ÚLTIMA
+  MUDANÇA") e quando o `stale_after` passou ("⚠ VENCIDA desde ..."). Data ilegível conta como vencida.
+- Os avisos não mudam a ordem dos resultados. Nota sem `generated`, como as que você mesmo escreveu, não leva aviso.
+- O `brain_consolidar` lista as notas de agente sem revisão e as vencidas, primeiro as que mais aparecem nas buscas.
+- A API devolve também `nivel_confianca` (`unverified`, `machine-confirmed` ou `human-reviewed`) e
+  `avisos_confianca`.
 
 ## Configuração
 
@@ -234,6 +271,10 @@ As variáveis ficam no `.env` (veja `.env.example`) e chegam ao Cortex pelo comp
 | `LOW_CONFIDENCE_THRESHOLD` / `AUTO_LINK_THRESHOLD` | 0,62 / 0,70 | Limiares (o perfil também define; a variável vence) |
 | `REVOGADA_PESO` | 0,5 | Multiplica o RRF de nota revogada (0 a 1); 1 só avisa, sem mudar a ordem |
 | `FUSO` | vazio (UTC no Docker) | Fuso do "hoje" da vigência, ex.: `America/Sao_Paulo` |
+| `MCP_ALLOWED_HOSTS` | vazio (só localhost) | Hosts aceitos pelo MCP HTTP, separados por vírgula (ex.: `127.0.0.1:*,192.168.0.10:*`). Precisa quando o Cortex roda num servidor e o agente está em outra máquina |
+
+A porta 5433 do Postgres pode já estar em uso (outro Postgres, ou sistemas que usam essa porta, como o e-SUS PEC).
+Nesse caso, troque `POSTGRES_PORT` no `.env`.
 
 ### Reranque opcional
 
