@@ -192,48 +192,46 @@ RETURNS TABLE (
     rrf_score FLOAT,
     note_rank BIGINT                      -- posição da nota na via de fichas (NULL = fora das 25)
 ) LANGUAGE sql STABLE AS $$
--- Empates (mesma distância, mesmo score do FTS, mesmo RRF) se desfazem por file_path e chunk_index, nunca pelo id:
--- reindexar uma nota apaga e recria os trechos dela com ids novos, e a ordem mudaria sem ninguém mexer no ranking.
 WITH notas AS MATERIALIZED (  -- notas que passam nos filtros de pasta
-    SELECT n.id, n.file_path, n.ficha_embedding
+    SELECT n.id, n.ficha_embedding
     FROM notes n
     WHERE (folder_prefix IS NULL OR n.file_path LIKE folder_prefix || '%')
       AND (include_folders IS NULL OR EXISTS (SELECT 1 FROM unnest(include_folders) f WHERE n.file_path LIKE f || '%'))
       AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(exclude_folders, '{}')) f WHERE n.file_path LIKE f || '%')
 ),
 distancias AS MATERIALIZED (  -- sem ORDER BY aqui dentro o planejador não tem como trocar pelo HNSW (vetor exato)
-    SELECT c.id, c.note_id, n.file_path, c.chunk_index, c.embedding <=> query_vector AS dist
+    SELECT c.id, c.note_id, c.embedding <=> query_vector AS dist
     FROM chunks c
     JOIN notas n ON n.id = c.note_id
 ),
 vector_matches AS (
-    SELECT id, ROW_NUMBER() OVER (ORDER BY dist, file_path, chunk_index) AS rank
+    SELECT id, ROW_NUMBER() OVER (ORDER BY dist, id) AS rank
     FROM distancias
-    ORDER BY dist, file_path, chunk_index
+    ORDER BY dist, id
     LIMIT 25
 ),
 text_matches AS (
     SELECT
         fts.chunk_id AS id,
-        ROW_NUMBER() OVER (ORDER BY fts.score DESC, n.file_path, c.chunk_index) AS rank
+        ROW_NUMBER() OVER (ORDER BY fts.score DESC, fts.chunk_id) AS rank
     FROM cortex_fts_candidates(query_text, fts_mode) fts
     JOIN chunks c ON c.id = fts.chunk_id
     JOIN notas n ON n.id = c.note_id
-    ORDER BY fts.score DESC, n.file_path, c.chunk_index
+    ORDER BY fts.score DESC, fts.chunk_id
     LIMIT 25
 ),
 note_matches AS (
-    SELECT n.id AS note_id, ROW_NUMBER() OVER (ORDER BY n.ficha_embedding <=> query_vector, n.file_path) AS rank
+    SELECT n.id AS note_id, ROW_NUMBER() OVER (ORDER BY n.ficha_embedding <=> query_vector, n.id) AS rank
     FROM notas n
     WHERE n.ficha_embedding IS NOT NULL AND note_weight > 0
-    ORDER BY n.ficha_embedding <=> query_vector, n.file_path
+    ORDER BY n.ficha_embedding <=> query_vector, n.id
     LIMIT 25
 ),
 note_best AS (  -- nota que só a ficha trouxe entra pelo trecho mais próximo da pergunta
     SELECT DISTINCT ON (d.note_id) d.id
     FROM distancias d
     JOIN note_matches nm ON nm.note_id = d.note_id
-    ORDER BY d.note_id, d.dist, d.chunk_index
+    ORDER BY d.note_id, d.dist, d.id
 ),
 candidatos AS (
     SELECT id FROM vector_matches
@@ -269,6 +267,6 @@ SELECT
 FROM combined comb
 JOIN chunks c ON c.id = comb.chunk_id
 JOIN notes n ON n.id = c.note_id
-ORDER BY comb.rrf DESC, n.file_path, c.chunk_index
+ORDER BY comb.rrf DESC, comb.chunk_id
 LIMIT match_limit;
 $$;
